@@ -1,17 +1,3 @@
-//! HMAC sign + verify for impression/click URLs.
-//!
-//! Phase 3.16. Pure-Rust, no DB. The decision endpoint
-//! (Phase 3.18) calls `sign` to mint impression/click URLs; the
-//! `/e/...` event endpoints (Phase 3.25) call `verify` against
-//! the current and (during the 8-hour overlap) previous per-
-//! project secret. `dedup_key` stays stable across rotation —
-//! it's keyed on `project_id` itself, not on the rotating
-//! signing secret, which is what makes "dedup spans rotation
-//! cleanly" (`API.md` § 4 "Replay, dedup, and counts").
-//!
-//! Spec refs: `API.md` § 4 "Signature payload",
-//! `REQUIREMENTS.md` § 6.3.
-
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::digest::{Digest, Key, KeyInit};
@@ -20,13 +6,9 @@ use sha2::Sha256;
 
 type HmacSha256 = SimpleHmac<Sha256>;
 
-/// Default per-URL TTL (24 h, `REQUIREMENTS.md` § 6.3).
 pub const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
-/// Rotation overlap window (`REQUIREMENTS.md` § 6.3).
 pub const ROTATION_OVERLAP_SECS: u64 = 8 * 60 * 60;
 
-/// Event kind discriminator. Matches the prefix used in
-/// `/e/i/...` (impression) and `/e/c/...` (click) URLs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EventKind {
     Impression,
@@ -49,40 +31,24 @@ impl EventKind {
     }
 }
 
-/// The HMAC payload. `API.md` § 4 "Signature payload":
-///
-///   project_id | ad_id | creative_id | placement_id_hash | issued_at | nonce
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignaturePayload {
     pub project_id: String,
     pub ad_id: i64,
     pub creative_id: i64,
-    /// Stable hash of the placement id from the request, so two
-    /// hits on the same placement collide for dedup. We store the
-    /// full 16 bytes of an HMAC-SHA256 keyed on project_id.
     pub placement_id_hash: [u8; 16],
-    /// Unix epoch seconds when the URL was minted.
     pub issued_at_secs: u64,
     pub nonce: [u8; 8],
 }
 
-/// Errors raised by `verify`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyError {
     Encoding(base64::DecodeError),
-    /// The encoded blob is shorter than the wire format requires
-    /// or has an invalid base64 alphabet.
     Malformed,
-    /// HMAC mismatch under both the current and (when supplied)
-    /// previous secret. Includes "no signing secrets" trivially.
     BadSignature,
-    /// `now - issued_at_secs > ttl_secs`.
     Expired,
 }
 
-/// Compose the binary record from `API.md` § 4. Stable across
-/// versions: any change here is a breaking change to every
-/// in-flight URL.
 fn keyed(secret: &[u8]) -> HmacSha256 {
     let mut key = Key::<HmacSha256>::default();
     if secret.len() <= key.len() {
@@ -95,8 +61,7 @@ fn keyed(secret: &[u8]) -> HmacSha256 {
 }
 
 fn pack_record(p: &SignaturePayload) -> Vec<u8> {
-    // project_id is variable length; we length-prefix it as u8
-    // since project ids are small (`pj_` + 12 hex = 15 bytes).
+    // Changing this layout breaks every URL already in flight.
     let pid = p.project_id.as_bytes();
     assert!(pid.len() <= u8::MAX as usize, "project_id too long");
     let mut out = Vec::with_capacity(1 + pid.len() + 8 + 8 + 16 + 8 + 8);
@@ -127,7 +92,8 @@ fn unpack_record(buf: &[u8]) -> Option<SignaturePayload> {
     })
 }
 
-// The caller needs the project to find the secret that verifies the record, so nothing here is trusted yet.
+// The caller needs the project to find the secret that verifies the record, so nothing here is
+// trusted yet.
 pub fn unverified_project_id(signed: &str) -> Option<String> {
     let (record, _) = signed.split_once('.')?;
     let record = URL_SAFE_NO_PAD.decode(record).ok()?;
@@ -140,9 +106,6 @@ fn split_project_id(record: &[u8]) -> Option<(&str, &[u8])> {
     Some((std::str::from_utf8(project_id).ok()?, rest))
 }
 
-/// Sign the payload with `secret`, returning the URL-safe
-/// base64 (`<record>.<mac>`). The `.` separator lets `verify`
-/// scan for the boundary cheaply.
 pub fn sign(payload: &SignaturePayload, secret: &[u8]) -> String {
     let record = pack_record(payload);
     let mut mac = keyed(secret);
@@ -153,10 +116,6 @@ pub fn sign(payload: &SignaturePayload, secret: &[u8]) -> String {
     format!("{r}.{m}")
 }
 
-/// Verify `signed` against `current_secret`; if that fails and
-/// `previous_secret` is supplied, fall back to it (rotation
-/// overlap). On success returns the parsed payload after
-/// checking TTL against `now_secs`.
 pub fn verify(
     signed: &str,
     current_secret: &[u8],
@@ -195,13 +154,7 @@ fn mac_matches(record: &[u8], expected: &[u8], secret: &[u8]) -> bool {
     mac.verify_slice(expected).is_ok()
 }
 
-/// `dedup_key` per `API.md` § 4 "Replay, dedup, and counts" —
-/// truncated HMAC-SHA256 to 16 bytes. The key is the
-/// project_id itself rather than the rotating signing secret;
-/// that's what makes the dedup_key stable across rotation
-/// (the rotated signing secret would change the HMAC tag, so
-/// reusing it would reset dedup at the rotation boundary,
-/// which is exactly the bug the spec calls out).
+// Keyed on the project id and not the signing secret, so the key survives a secret rotation.
 pub fn dedup_key(project_id: &str, kind: EventKind, nonce: &[u8; 8]) -> [u8; 16] {
     let mut mac = keyed(project_id.as_bytes());
     mac.update(&[kind.as_byte()]);
@@ -212,9 +165,6 @@ pub fn dedup_key(project_id: &str, kind: EventKind, nonce: &[u8; 8]) -> [u8; 16]
     out
 }
 
-/// Helper: hash a placement id (caller-supplied string) into the
-/// 16-byte field carried in the signature payload. Keyed on
-/// project_id so two projects can't collide at the row level.
 pub fn placement_id_hash(project_id: &str, placement_id: &str) -> [u8; 16] {
     let mut mac = keyed(project_id.as_bytes());
     mac.update(placement_id.as_bytes());
@@ -270,7 +220,6 @@ mod tests {
         let p = payload();
         let secret = b"secret-1";
         let mut s = sign(&p, secret);
-        // Flip a char near the end of the MAC.
         let last = s.pop().unwrap();
         s.push(if last == 'A' { 'B' } else { 'A' });
         let r = verify(&s, secret, None, p.issued_at_secs + 1, DEFAULT_TTL_SECS);
@@ -291,28 +240,19 @@ mod tests {
 
     #[test]
     fn rotation_overlap_old_url_verifies_under_previous_secret() {
-        // URL minted under the old secret. Then rotate. Old URL
-        // must still verify under (current, previous) within the
-        // overlap window.
         let p = payload();
         let old = b"secret-old";
         let new = b"secret-new";
         let s = sign(&p, old);
-        let now = p.issued_at_secs + 60; // 1 min after issue
-                                         // After rotation: current = new, previous = old.
+        let now = p.issued_at_secs + 60;
         let parsed = verify(&s, new, Some(old), now, DEFAULT_TTL_SECS).unwrap();
         assert_eq!(parsed, p);
-        // After overlap closes (previous == None), the same URL is
-        // rejected.
         let r = verify(&s, new, None, now, DEFAULT_TTL_SECS);
         assert_eq!(r, Err(VerifyError::BadSignature));
     }
 
     #[test]
     fn dedup_key_stable_across_rotation() {
-        // Two URLs with the same nonce + kind under different
-        // signing secrets must produce the same dedup_key. This
-        // is the invariant from `API.md` § 4.
         let p = payload();
         let pid = &p.project_id;
         let dk1 = dedup_key(pid, EventKind::Impression, &p.nonce);

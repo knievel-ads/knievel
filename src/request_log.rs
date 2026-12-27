@@ -1,67 +1,3 @@
-//! Per-request structured logging middleware (Phase 4.12).
-//!
-//! Emits one structured tracing event per completed HTTP request,
-//! regardless of status. The shape is deliberately spartan:
-//!
-//! - `method` — HTTP method
-//! - `path` — URI path (no query string, no matched route); see
-//!   "Choices" below
-//! - `status` — final HTTP status code
-//! - `latency_ms` — wall-clock from middleware-enter to
-//!   middleware-exit, integer milliseconds
-//! - `request_id` — minted at middleware-enter (32 hex chars from
-//!   OsRng) unless an inbound `x-request-id` is present and looks
-//!   safe to honor
-//!
-//! For 5xx the line is at `tracing::error!` level; for slow
-//! requests crossing `slow_ms` it bumps to `tracing::warn!`. Every
-//! response carries the `x-request-id` response header so clients
-//! can correlate failures with server-side log lines.
-//!
-//! ## Choices
-//!
-//! 1. **URI path, not matched route.** Poem's `Endpoint` trait
-//!    doesn't expose the matched route in a stable way that's
-//!    available *after* the inner endpoint resolves. URI path is
-//!    concrete, always available, and what an operator already
-//!    sees in nginx access logs.
-//!
-//! 2. **No query string.** The cost of a query-key allow-list
-//!    getting it wrong (logging a `?token=…` value) is much higher
-//!    than the cost of operators losing query visibility — most
-//!    knievel parameters are paginated `limit`/`cursor` /
-//!    `external_id`, none of which we need in the log line.
-//!
-//! 3. **No body, no Authorization header, no Cookie header.**
-//!    Bodies may contain Liquid templates / customer secrets / PII;
-//!    Authorization is a bearer; Cookie carries the same thing for
-//!    PKCE flows. The presence-or-absence of a bearer is implicit
-//!    in the bearer-rejection log line at `src/auth/security.rs`.
-//!
-//! 4. **No principal `actor_id` at info level.** The principal's
-//!    `org_id` and `role` are useful for "this user can't see X"
-//!    debugging; `actor_id` (= the token row id or the JWT subject)
-//!    is one bit closer to PII. Today the middleware can't see the
-//!    principal at all — `BearerAuth` runs *inside* the inner
-//!    endpoint — so this is moot, but the rule is documented here
-//!    for the day a `tracing::Span` field gets populated from a
-//!    handler.
-//!
-//! 5. **Hot-path consideration.** The decision endpoint
-//!    (`POST /v1/projects/:project_id/decisions`) is the highest-
-//!    throughput surface. Trust `logging.request_log_skip_paths`
-//!    to let operators turn it off there if needed; v0 doesn't
-//!    grow a sampling system. Operators with tight budgets add
-//!    the path to the skip list. (`logging.decisions_sample_rate`
-//!    in the chart is for a different sampler that doesn't read
-//!    this middleware.)
-//!
-//! 6. **`x-request-id` is honored when present.** Inbound IDs that
-//!    look like a printable, length-bounded ASCII string are
-//!    accepted verbatim; anything else (control characters, > 128
-//!    chars, < 8 chars) is replaced with a freshly minted ID. The
-//!    response always carries the *effective* ID.
-
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -71,16 +7,9 @@ use poem::{Endpoint, IntoResponse, Middleware, Request, Response, Result};
 
 const HEADER: &str = "x-request-id";
 
-/// Configuration handed to the middleware at install time.
 #[derive(Clone, Debug)]
 pub struct RequestLogConfig {
-    /// Skip-list of exact-match paths whose requests are NOT
-    /// logged. The standard probe paths (`/healthz`, `/readyz`)
-    /// are the default; operators add hot endpoints when needed.
     pub skip_paths: Arc<Vec<String>>,
-    /// Latency threshold above which a request is logged at
-    /// `warn!` regardless of status. Helps surface slow-but-200
-    /// paths.
     pub slow_ms: u64,
 }
 
@@ -93,7 +22,6 @@ impl Default for RequestLogConfig {
     }
 }
 
-/// Middleware factory.
 #[derive(Clone, Debug, Default)]
 pub struct RequestLog {
     cfg: RequestLogConfig,
@@ -128,23 +56,13 @@ impl<E: Endpoint> Endpoint for RequestLogEndpoint<E> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
 
-        // Honor inbound x-request-id if present and safe; mint
-        // otherwise. We never blindly forward an inbound value —
-        // tag it onto the response only after the validation
-        // below.
         let request_id = req
             .header(HEADER)
             .and_then(safe_request_id)
             .unwrap_or_else(mint_request_id);
 
-        // Stash on the request so handlers can read it via
-        // `req.data::<RequestId>()` if they want to (none today).
         req.set_data(RequestId(request_id.clone()));
 
-        // Skip-list: emit no log line, but still attach the
-        // response header so correlation is possible if the load
-        // balancer is logging the header. Probe traffic (k8s
-        // /healthz / /readyz) is the canonical reason to skip.
         let skip = self.cfg.skip_paths.iter().any(|p| p == &path);
 
         let result = self.inner.call(req).await;
@@ -189,10 +107,6 @@ impl<E: Endpoint> Endpoint for RequestLogEndpoint<E> {
     }
 }
 
-/// Extension stashed on the `Request` so handlers / extractors
-/// can pull the request_id without re-parsing the header. Held
-/// behind a newtype so `Request::data::<RequestId>()` is
-/// unambiguous.
 #[derive(Clone, Debug)]
 pub struct RequestId(pub String);
 
@@ -224,9 +138,6 @@ fn safe_request_id(raw: &str) -> Option<String> {
 }
 
 fn mint_request_id() -> String {
-    // 16 random bytes → 32 lowercase hex chars. Argon2 is
-    // already a dependency, so we lift its OsRng rather than
-    // adding a separate `rand` import.
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
     let mut s = String::with_capacity(32);
@@ -247,10 +158,6 @@ fn log_event(
     err_chain: Option<&str>,
     slow_ms: u64,
 ) {
-    // 5xx → error, slow-but-otherwise-fine → warn, 4xx and 2xx /
-    // 3xx → info. The shape (same field set) is identical at
-    // every level so operators get one Loki/Splunk query that
-    // works across status classes.
     let s = status.as_u16();
     let slow = latency_ms >= slow_ms;
     if s >= 500 {
@@ -296,10 +203,6 @@ mod tests {
     use tracing_subscriber::registry::LookupSpan;
     use tracing_subscriber::Layer;
 
-    /// Tracing layer that captures rendered events into an
-    /// in-memory buffer the tests can inspect. Picked over
-    /// `tracing-test` to avoid adding a dev-dep purely for two
-    /// assertions; the layer is small enough to inline.
     #[derive(Clone, Default)]
     struct CaptureLayer {
         events: Arc<Mutex<Vec<String>>>,
@@ -374,7 +277,6 @@ mod tests {
 
     #[handler]
     async fn slow_handler() -> &'static str {
-        // ~25ms — well over the test slow_ms threshold (10).
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         "slow-ok"
     }

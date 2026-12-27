@@ -1,13 +1,3 @@
-//! Event channel + COPY flusher.
-//!
-//! Phase 3.21. Decisions and impression/click events are
-//! buffered in a bounded `tokio::mpsc` channel and `COPY`'d to
-//! `events_raw` in batches every 1–2 s or every 5 k events,
-//! whichever comes first. Channel saturation surfaces as
-//! `503 event_channel_saturated` on the decision endpoint.
-//!
-//! Spec refs: `REQUIREMENTS.md` § 7.6, `API.md` § 4.
-
 use std::time::Duration;
 
 use sqlx::PgPool;
@@ -16,8 +6,6 @@ use tokio::time::{interval, MissedTickBehavior};
 
 use crate::error::DbError;
 
-/// One event row queued for COPY. Field set mirrors the
-/// `events_raw` table from migration `0010_events_raw.sql`.
 #[derive(Debug, Clone)]
 pub struct Event {
     pub ts_ms: i64,
@@ -47,14 +35,10 @@ pub enum EventKind {
     Click = 2,
 }
 
-/// Default channel capacity. Sized for ~5 k events / second over
-/// a 1 s drain window.
 pub const DEFAULT_CAPACITY: usize = 8_192;
-/// Drain whichever is sooner.
 pub const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 pub const DRAIN_BATCH: usize = 5_000;
 
-/// Sender side. Cloneable; every handler gets one.
 #[derive(Clone)]
 pub struct EventSender {
     tx: mpsc::Sender<Event>,
@@ -62,17 +46,11 @@ pub struct EventSender {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SendError {
-    /// Backpressure — buffer is full and the flusher hasn't
-    /// caught up. Decision endpoint surfaces this as
-    /// `503 event_channel_saturated`.
     ChannelSaturated,
-    /// Flusher is gone (process is shutting down).
     FlusherDown,
 }
 
 impl EventSender {
-    /// Non-blocking send. Returns `ChannelSaturated` immediately
-    /// rather than blocking the request handler.
     pub fn try_send(&self, e: Event) -> Result<(), SendError> {
         match self.tx.try_send(e) {
             Ok(()) => Ok(()),
@@ -82,9 +60,6 @@ impl EventSender {
     }
 }
 
-/// Spawn the flusher task. Returns the `EventSender` handlers
-/// share, plus a `JoinHandle` so the parent can `await` graceful
-/// drain on shutdown.
 pub fn spawn(pool: PgPool, capacity: usize) -> (EventSender, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<Event>(capacity);
     let handle = tokio::spawn(flusher_loop(pool, rx));
@@ -98,15 +73,11 @@ async fn flusher_loop(pool: PgPool, mut rx: mpsc::Receiver<Event>) {
     loop {
         tokio::select! {
             biased;
-            // Drain the channel as fast as possible up to the
-            // batch limit; then flush.
             n = {
                 let want = DRAIN_BATCH - batch.len();
                 rx.recv_many(&mut batch, want)
             } => {
                 if n == 0 {
-                    // Sender side dropped. Flush whatever we
-                    // have and exit.
                     if !batch.is_empty() {
                         if let Err(e) = flush_batch(&pool, &batch).await {
                             tracing::warn!(error = %e, batch_size = batch.len(), "events COPY failed; dropping batch");
@@ -135,10 +106,6 @@ async fn flusher_loop(pool: PgPool, mut rx: mpsc::Receiver<Event>) {
     tracing::info!("event flusher exited cleanly");
 }
 
-/// Encode and `COPY` a batch into `events_raw`. Uses
-/// per-row INSERTs for v0 simplicity; `COPY` (binary or CSV)
-/// is the same shape and a follow-up optimization, deferred
-/// until the load-test (5.7) shows the INSERT path bottlenecking.
 async fn flush_batch(pool: &PgPool, batch: &[Event]) -> Result<(), DbError> {
     if batch.is_empty() {
         return Ok(());
@@ -147,12 +114,7 @@ async fn flush_batch(pool: &PgPool, batch: &[Event]) -> Result<(), DbError> {
         .begin()
         .await
         .map_err(|e| DbError::during("events flusher begin", e))?;
-    // We must bind the org_id GUC to satisfy the events_raw RLS
-    // policy. Events from multiple orgs flow through the same
-    // batch, so we set the GUC per row in a tiny prologue to
-    // each INSERT. Note: this means the flusher writes events
-    // for whichever org_id each event carries, regardless of any
-    // request-scoped principal.
+    // RLS on `events_raw` is per org and one batch mixes orgs, so the org is bound for each row.
     for e in batch {
         sqlx::query("SELECT set_config('knievel.org_id', $1, true)")
             .bind(&e.org_id)
@@ -234,7 +196,6 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<Event>(1);
         let s = EventSender { tx };
         s.try_send(fake_event()).unwrap();
-        // Second send fills the channel beyond capacity.
         let r = s.try_send(fake_event());
         assert_eq!(r, Err(SendError::ChannelSaturated));
     }
@@ -250,8 +211,6 @@ mod tests {
 
     #[test]
     fn event_kind_discriminants_match_migration() {
-        // The events_raw schema column `kind` is a smallint that
-        // stores 0/1/2 — keep the wire enum in sync.
         assert_eq!(EventKind::Decision as i16, 0);
         assert_eq!(EventKind::Impression as i16, 1);
         assert_eq!(EventKind::Click as i16, 2);

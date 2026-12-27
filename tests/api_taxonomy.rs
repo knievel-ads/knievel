@@ -1,11 +1,3 @@
-//! API tests: read-only taxonomy + project-creation seeding.
-//!
-//! Phase 3.13. Asserts that creating a project seeds default
-//! channels / priorities / ad_types under that project, and the
-//! read endpoints return them tenant-scoped.
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
@@ -74,8 +66,6 @@ async fn project_creation_seeds_default_taxonomy() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Create the project — handler seeds taxonomy in the same
-    // transaction as the project insert.
     let resp = cli
         .post("/v1/orgs/org_a/projects")
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -86,7 +76,6 @@ async fn project_creation_seeds_default_taxonomy() -> Result<()> {
     let body: serde_json::Value = resp.json().await.value().deserialize();
     let pj = body["id"].as_str().unwrap().to_string();
 
-    // Channels: 3 seeded.
     let resp = cli
         .get(format!("/v1/projects/{pj}/channels"))
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -103,7 +92,6 @@ async fn project_creation_seeds_default_taxonomy() -> Result<()> {
     assert!(names.contains(&"Web"));
     assert!(names.contains(&"Mobile"));
 
-    // Priorities: 3 seeded, ordered by tier ascending.
     let resp = cli
         .get(format!("/v1/projects/{pj}/priorities"))
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -116,7 +104,6 @@ async fn project_creation_seeds_default_taxonomy() -> Result<()> {
     assert_eq!(items[0]["name"], serde_json::json!("House"));
     assert_eq!(items[0]["tier"].as_i64(), Some(1));
 
-    // Ad types: 4 seeded, with width/height.
     let resp = cli
         .get(format!("/v1/projects/{pj}/ad-types"))
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -129,8 +116,6 @@ async fn project_creation_seeds_default_taxonomy() -> Result<()> {
     let names: Vec<&str> = items.iter().map(|i| i["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"Medium Rectangle"));
 
-    // Cross-tenant: org_b admin can't read org_a's seeded
-    // priorities (project_id mismatch resolves to wrong_tenant).
     let resp = cli
         .get(format!("/v1/projects/{pj}/priorities"))
         .header("Authorization", format!("Bearer {}", f.org_b_admin))

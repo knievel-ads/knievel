@@ -1,23 +1,3 @@
-//! Cursor-based list pagination per `API.md` § "Pagination."
-//!
-//! Wire format: `?limit=N&cursor=<opaque>`. Default limit 50,
-//! hard cap 500. The cursor encodes `(kind, last_id)` as
-//! `base64url(JSON)` — server validates the cursor's `kind`
-//! matches the endpoint receiving it so a cursor minted by
-//! `listAdvertisers` can't be replayed against `listCampaigns`
-//! (returns `400 invalid_cursor`).
-//!
-//! Sort key is the bigserial `id` column on every paginated
-//! resource, descending — "newest first" matches the existing
-//! list-handler behavior. `WHERE id < cursor.last_id` resumes
-//! from where the prior page left off; the `LIMIT N+1` peek
-//! detects whether more pages exist without a separate COUNT.
-//!
-//! Filter changes between pages are the caller's responsibility —
-//! the cursor only carries `last_id`, so mixing it with a
-//! different filter set may skip rows or return duplicates.
-//! Documented in `API.md`.
-
 use base64::Engine;
 use serde::Deserialize;
 
@@ -26,11 +6,7 @@ pub const MAX_LIMIT: i64 = 500;
 
 #[derive(Debug, Deserialize)]
 struct CursorState {
-    /// Resource literal — server validates this matches the
-    /// endpoint to catch cursor-cross-resource replay.
     kind: String,
-    /// Last seen primary-key id from the prior page. Next page
-    /// resumes with `WHERE id < last_id ORDER BY id DESC`.
     last_id: i64,
 }
 
@@ -60,13 +36,6 @@ impl PaginationError {
     }
 }
 
-/// Resolve `(after_id, effective_limit, bumped_limit)` from
-/// caller-supplied `limit` and `cursor` query params.
-/// `bumped_limit` is the value to pass to SQL `LIMIT` —
-/// `effective_limit + 1` so a single query reveals "there's at
-/// least one more row past this page."
-///
-/// Pass `None` for `cursor` on the first page.
 pub fn resolve(
     limit: Option<i64>,
     cursor: Option<&str>,
@@ -99,25 +68,12 @@ pub fn resolve(
 
 #[derive(Debug)]
 pub struct Resolved {
-    /// `id` of the last row on the previous page, if any.
-    /// SQL: `WHERE id < $after_id` when `Some`.
     pub after_id: Option<i64>,
-    /// Caller-requested page size after defaulting + bounds-check.
-    /// Use this to truncate the rows returned.
     pub effective_limit: i64,
-    /// `effective_limit + 1` — value to pass to SQL `LIMIT` so
-    /// the "is there another page?" peek works in one query.
+    // One row past the page tells whether there is another page.
     pub bumped_limit: i64,
 }
 
-/// Build the next-page cursor from a freshly-fetched page. Pass
-/// the rows returned from SQL (including the `+1` peek row) and
-/// a closure that extracts the row's `id`. Returns `None` when
-/// there's no next page (`rows.len() <= effective_limit`).
-///
-/// Callers should also truncate `rows` to `effective_limit`
-/// before returning to the wire — this function only computes
-/// the cursor; it does not mutate the slice.
 pub fn next_cursor<T>(
     rows: &[T],
     resolved: &Resolved,
@@ -189,7 +145,6 @@ mod tests {
 
     #[test]
     fn cursor_payload_shape_rejected() {
-        // Valid base64url of "hello" — not JSON, not a cursor.
         let bad = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"hello");
         let e = decode(&bad, "advertisers").unwrap_err();
         assert_eq!(e.code(), "invalid_cursor");
@@ -240,7 +195,7 @@ mod tests {
 
     #[test]
     fn next_cursor_when_more_rows() {
-        let rows = vec![10_i64, 9, 8, 7, 6, 5]; // 6 rows, effective limit 5 → more pages
+        let rows = vec![10_i64, 9, 8, 7, 6, 5];
         let r = Resolved {
             after_id: None,
             effective_limit: 5,
@@ -253,7 +208,7 @@ mod tests {
 
     #[test]
     fn next_cursor_when_exact_page() {
-        let rows = vec![10_i64, 9, 8, 7, 6]; // 5 rows == limit → no more
+        let rows = vec![10_i64, 9, 8, 7, 6];
         let r = Resolved {
             after_id: None,
             effective_limit: 5,
@@ -264,7 +219,7 @@ mod tests {
 
     #[test]
     fn next_cursor_when_partial_page() {
-        let rows = vec![10_i64, 9, 8]; // 3 rows < limit → no more
+        let rows = vec![10_i64, 9, 8];
         let r = Resolved {
             after_id: None,
             effective_limit: 5,

@@ -1,15 +1,3 @@
-//! `knievel-cli` — admin CLI sibling of the knievel server binary.
-//!
-//! Phase 4.2 introduced `seed-demo`. The `admin` subcommand surface
-//! covers operator-level tasks (today: `create-org`; future:
-//! `mint-token`, `revoke-token`, `list-orgs`). Further phases add
-//! `migrate` (run migrations standalone), `snapshot` (debug-inspect),
-//! and a generated subcommand surface that wraps the OpenAPI client.
-//!
-//! Refs: `REQUIREMENTS.md` § 8 item 4; `AUTH.md` "Local
-//! Development" + "Authorization"; `MIGRATION_RX.md` "Local
-//! Development for RX Engineers."
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -158,9 +146,7 @@ async fn run_seed_demo(flags: SeedDemoFlags) -> Result<(), SeedError> {
         out.priority_id, out.ad_type_id
     );
 
-    // The token is written to the file path when set; print it to
-    // stdout only when no file path was supplied so accidental
-    // pipes / `docker compose logs` don't leak the bearer.
+    // The token goes to stdout only when there is no file, so container logs don't leak it.
     if flags.write_token_to.is_none() {
         println!("  token={}", out.token);
     } else if let Some(p) = &flags.write_token_to {

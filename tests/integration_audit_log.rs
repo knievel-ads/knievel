@@ -1,18 +1,3 @@
-//! Integration test: `audit_log` is append-only and tenant-isolated.
-//!
-//! Phase 3.4. Spec refs:
-//!   - `REQUIREMENTS.md` § 7.3 (audit_log: append-only, 365-day
-//!     retention, monthly partitioned)
-//!   - `TESTING.md` § 5.2 ("Append-only — `UPDATE` on `audit_log`
-//!     is denied by RLS policy")
-//!
-//! Append-only is enforced by RLS via the absence of `FOR UPDATE`
-//! and `FOR DELETE` policies. Postgres' FORCE'd RLS default-denies
-//! operations without a matching policy, so UPDATE/DELETE find
-//! zero rows visible and silently affect zero rows.
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use testlib::tenant::begin_bound;
 use testlib::Result;
 
@@ -25,7 +10,6 @@ async fn audit_log_is_append_only_and_tenant_scoped() -> Result<()> {
 
     let db = testlib::db::ephemeral().await?;
 
-    // Seed two orgs.
     for org in ["org_a", "org_b"] {
         let mut tx = begin_bound(&db.pool, org, None).await?;
         sqlx::query("INSERT INTO knievel.organizations (id, name) VALUES ($1, $2)")
@@ -36,7 +20,6 @@ async fn audit_log_is_append_only_and_tenant_scoped() -> Result<()> {
         tx.commit().await?;
     }
 
-    // Insert one audit row under each org.
     for org in ["org_a", "org_b"] {
         let mut tx = begin_bound(&db.pool, org, None).await?;
         sqlx::query(
@@ -49,7 +32,6 @@ async fn audit_log_is_append_only_and_tenant_scoped() -> Result<()> {
         tx.commit().await?;
     }
 
-    // Org A sees one row, never org B's.
     {
         let mut tx = begin_bound(&db.pool, "org_a", None).await?;
         let count: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM knievel.audit_log")
@@ -64,9 +46,6 @@ async fn audit_log_is_append_only_and_tenant_scoped() -> Result<()> {
         tx.rollback().await?;
     }
 
-    // Append-only: UPDATE finds zero rows visible to UPDATE because
-    // no FOR UPDATE policy exists. The statement succeeds but
-    // affects 0 rows; the original row stays put.
     {
         let mut tx = begin_bound(&db.pool, "org_a", None).await?;
         let result =
@@ -81,7 +60,6 @@ async fn audit_log_is_append_only_and_tenant_scoped() -> Result<()> {
         tx.commit().await?;
     }
 
-    // The row's reason is unchanged.
     {
         let mut tx = begin_bound(&db.pool, "org_a", None).await?;
         let reason: String = sqlx::query_scalar("SELECT reason FROM knievel.audit_log")
@@ -94,7 +72,6 @@ async fn audit_log_is_append_only_and_tenant_scoped() -> Result<()> {
         tx.rollback().await?;
     }
 
-    // Same for DELETE.
     {
         let mut tx = begin_bound(&db.pool, "org_a", None).await?;
         let result = sqlx::query("DELETE FROM knievel.audit_log WHERE org_id = 'org_a'")
@@ -108,7 +85,6 @@ async fn audit_log_is_append_only_and_tenant_scoped() -> Result<()> {
         tx.commit().await?;
     }
 
-    // Row still present.
     {
         let mut tx = begin_bound(&db.pool, "org_a", None).await?;
         let count: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM knievel.audit_log")
@@ -118,8 +94,6 @@ async fn audit_log_is_append_only_and_tenant_scoped() -> Result<()> {
         tx.rollback().await?;
     }
 
-    // Cross-tenant write attempt — bound to org_a, try to insert
-    // a row whose org_id is org_b. WITH CHECK rejects.
     {
         let mut tx = begin_bound(&db.pool, "org_a", None).await?;
         let result = sqlx::query(

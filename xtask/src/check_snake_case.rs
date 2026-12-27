@@ -1,33 +1,3 @@
-//! Hard-rule wire-format gate: every JSON property name and
-//! every operation parameter name in `openapi.yaml` is
-//! `snake_case`.
-//!
-//! Rationale: the v0 spec is JSON+snake_case. The convention is
-//! load-bearing — generated client codegen mostly handles the
-//! mapping, but every doc example, every test fixture, and every
-//! consumer's manual JSON construction has to agree. Mixed-case
-//! drift is observable in code review but easy to miss; this gate
-//! makes it loud.
-//!
-//! What we check:
-//!
-//! - For every component schema's `properties:` map, every key.
-//! - For every `paths.*.*.parameters[].name`, every name.
-//! - For every nested `properties:` (request/response inline
-//!   schemas), every key.
-//!
-//! What we ignore:
-//!
-//! - OpenAPI structural keys (`operationId`, `requestBody`,
-//!   `additionalProperties`, etc.) — those are spec metadata
-//!   under `paths:` / `components:` / etc. and follow OpenAPI's
-//!   own conventions, not knievel's wire format.
-//! - Schema names (`AdvertiserList`) — those are PascalCase by
-//!   generator convention.
-//! - Path-template parameters (`{project_id}` etc.) — these flow
-//!   through to URL paths, not JSON bodies; they happen to also
-//!   be snake_case but the rule is incidental.
-
 use std::fs;
 
 use crate::error::XtaskError;
@@ -45,9 +15,6 @@ pub fn run() -> Result<(), XtaskError> {
     let mut props_checked = 0_usize;
     let mut params_checked = 0_usize;
 
-    // Component schemas — recurse into nested `properties:` so
-    // request/response object types nested under `oneOf` etc.
-    // also get covered.
     if let Some(schemas) = spec
         .get("components")
         .and_then(|c| c.get("schemas"))
@@ -59,8 +26,6 @@ pub fn run() -> Result<(), XtaskError> {
         }
     }
 
-    // Operation parameters — `parameters[].name` on every path /
-    // operation.
     if let Some(paths) = spec.get("paths").and_then(Value::as_mapping) {
         for (path_key, path_item) in paths {
             let path_s = path_key.as_str().unwrap_or("?");
@@ -75,22 +40,10 @@ pub fn run() -> Result<(), XtaskError> {
                 for param in params {
                     let in_kind = param.get("in").and_then(Value::as_str).unwrap_or("");
                     if in_kind == "path" {
-                        // Path-template params surface in URLs;
-                        // they flow through `{project_id}`-shaped
-                        // OpenAPI paths and aren't user-authored
-                        // JSON. We still want them snake_case for
-                        // ergonomics but the rule is enforced via
-                        // the path-level `{snake_case}` shape, not
-                        // here.
                         continue;
                     }
                     if in_kind == "header" {
-                        // HTTP headers are Title-Case-Hyphenated
-                        // by RFC convention (`Idempotency-Key`,
-                        // `If-Match`, `Authorization`). The
-                        // snake_case rule is the JSON-body wire
-                        // format; HTTP headers obey HTTP
-                        // conventions instead.
+                        // HTTP header names follow HTTP's own casing.
                         continue;
                     }
                     let Some(name) = param.get("name").and_then(Value::as_str) else {
@@ -123,10 +76,6 @@ pub fn run() -> Result<(), XtaskError> {
     }
 }
 
-/// `snake_case` per the wire-format rule:
-/// - lowercase ASCII letters + digits + `_`
-/// - doesn't start or end with `_`
-/// - no consecutive `__`
 fn is_snake_case(name: &str) -> bool {
     if name.is_empty() || name.starts_with('_') || name.ends_with('_') || name.contains("__") {
         return false;
@@ -135,10 +84,6 @@ fn is_snake_case(name: &str) -> bool {
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Recursively walk a schema, finding every `properties:` map and
-/// asserting each key is snake_case. Also descends into `items:`,
-/// `oneOf:`, `anyOf:`, `allOf:`, and nested objects to catch
-/// inline-defined sub-schemas.
 fn walk_properties(node: &Value, where_: &str, violations: &mut Vec<String>, counter: &mut usize) {
     if let Some(props) = node.get("properties").and_then(Value::as_mapping) {
         for (key, sub_schema) in props {

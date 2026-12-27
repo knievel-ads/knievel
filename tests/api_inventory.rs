@@ -1,7 +1,3 @@
-//! API tests: sites + zones + sites:upsertByUrl.
-//!
-//! Phase 3.12. Skipped when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
@@ -76,7 +72,6 @@ async fn site_upsert_by_url_returns_201_then_200() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // First call: 201 Created.
     let resp = cli
         .post("/v1/projects/pj_a/sites/upsert-by-url")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -88,7 +83,6 @@ async fn site_upsert_by_url_returns_201_then_200() -> Result<()> {
     let first_id = body["id"].as_i64().unwrap();
     assert_eq!(body["url"], serde_json::json!("https://main.example"));
 
-    // Second call with the same URL: 200 OK, same row id.
     let resp = cli
         .post("/v1/projects/pj_a/sites/upsert-by-url")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -98,12 +92,8 @@ async fn site_upsert_by_url_returns_201_then_200() -> Result<()> {
     resp.assert_status_is_ok();
     let body: serde_json::Value = resp.json().await.value().deserialize();
     assert_eq!(body["id"].as_i64(), Some(first_id));
-    // Existing row is returned as-is — upsertByUrl is a "find or
-    // create", not an update. Renaming requires PATCH.
     assert_eq!(body["name"], serde_json::json!("Main"));
 
-    // Direct create with the same URL: 409 because of the unique
-    // (project_id, url) constraint.
     let resp = cli
         .post("/v1/projects/pj_a/sites")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -125,7 +115,6 @@ async fn zone_create_with_fk_and_cross_tenant() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Need a site first.
     let resp = cli
         .post("/v1/projects/pj_a/sites")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -144,7 +133,6 @@ async fn zone_create_with_fk_and_cross_tenant() -> Result<()> {
         serde_json::json!(["https://www.main.example"])
     );
 
-    // Zone create + GET cross-tenant.
     let resp = cli
         .post("/v1/projects/pj_a/zones")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -162,7 +150,6 @@ async fn zone_create_with_fk_and_cross_tenant() -> Result<()> {
         .await;
     resp.assert_status(poem::http::StatusCode::FORBIDDEN);
 
-    // Bad FK → 422.
     let resp = cli
         .post("/v1/projects/pj_a/zones")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))

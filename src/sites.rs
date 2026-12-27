@@ -1,11 +1,3 @@
-//! Sites — `/v1/projects/{projectId}/sites`.
-//!
-//! Phase 3.12. CRUD plus `:upsertByUrl` (the natural-key upsert
-//! `API.md` § 3.7 calls out — keyed on `(project_id, url)`).
-//! Aliases are stored as a text[] but uniqueness across
-//! `url + aliases` is application-layer for v0 (a partial
-//! expression-index can land later if write throughput needs it).
-
 use poem::web::Data;
 use poem_openapi::{
     param::{Path, Query},
@@ -235,11 +227,6 @@ impl SitesApi {
             },
             Err(e) => {
                 let kind = crate::sql::classify_pg_error(&e);
-                // sites has two unique keys — (project_id, external_id)
-                // and (project_id, url). Both surface as 409
-                // `external_id_conflict` for v0; the URL collision
-                // path will get its own code when O10 (atomic
-                // upsert_by_url) lands.
                 if kind.is_unique_violation() {
                     CreateResp::Conflict(Json(err(
                         "external_id_conflict",

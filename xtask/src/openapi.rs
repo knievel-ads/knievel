@@ -1,11 +1,3 @@
-//! OpenAPI spec generator + drift gate
-//! (`TESTING.md` § 6.3, § 12.7).
-//!
-//! `cargo xtask openapi` regenerates `openapi.yaml` from the
-//! binary's spec.
-//! `cargo xtask openapi --check` fails CI if the committed file
-//! differs.
-
 use std::fs;
 use std::path::Path;
 

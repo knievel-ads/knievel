@@ -1,23 +1,3 @@
-//! iai-callgrind benches for the decision pure path (Phase 5.9).
-//!
-//! Measures CPU instructions retired, L1 data-cache misses, last-
-//! level cache misses, and branch mispredictions per
-//! `decide_pure` call. Unlike criterion's wall-clock, these
-//! counters are **deterministic across hardware** — identical
-//! source on identical rustc emits identical instruction counts
-//! whether you run on a 2 vCPU GitHub Actions runner or a
-//! workstation. That's the property that makes
-//! `bench/results/v<X>.json` deltas authoritative across
-//! releases regardless of which runner ran them.
-//!
-//! Smaller fixture matrix than `decision_handler.rs` because
-//! callgrind is ~10–50× slower than wall-clock execution.
-//!
-//! Run:
-//!
-//!     sudo apt-get install -y valgrind
-//!     cargo bench --bench iai_decision
-
 #![expect(
     clippy::expect_used,
     reason = "a benchmark that cannot build its fixture has nothing to measure"
@@ -40,11 +20,7 @@ use common::{
     SnapshotShape, NOW_MS, PROJECT_ID, SNAPSHOT_VERSION,
 };
 
-// Lazy-initialized fixtures so the cost of building the snapshot
-// + request is amortized across the (single) measured call.
-// callgrind counts every instruction in the function body, so
-// keeping fixture construction outside the measurement window is
-// the only way to attribute counts cleanly to `decide_pure`.
+// Built outside the measured call, because callgrind counts every instruction in it.
 
 fn snap_100() -> &'static ProjectSnapshot {
     static S: OnceLock<ProjectSnapshot> = OnceLock::new();

@@ -1,23 +1,3 @@
-//! `audit_log` write helper.
-//!
-//! Phase 3.4 created the `audit_log` table; today only
-//! `tokens.rs` writes to it ad-hoc, and the two existing call
-//! sites disagree on `payload_hash` shape: mint correctly
-//! SHA-256s its canonical body while revoke binds the raw
-//! token id. This helper centralizes the shape so every future
-//! audit emission is symmetric.
-//!
-//! Spec refs:
-//!   - `REQUIREMENTS.md` § 7.3 (audit_log schema, append-only,
-//!     per-tenant via RLS).
-//!   - `AUTH.md` "Audit and observability".
-//!
-//! `payload_hash` is the SHA-256 hex digest of the canonical
-//! `serde_json::to_vec(payload)` when `payload` is `Some`, and
-//! `NULL` when `None`. The same canonical-JSON convention as
-//! `idempotency::body_hash` so future tooling that joins the two
-//! tables can compare hashes directly.
-
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
@@ -33,24 +13,6 @@ pub enum AuditError {
     Db(#[from] DbError),
 }
 
-/// Emit one `audit_log` row inside the caller's transaction. The
-/// caller owns the tx (they're typically committing it together
-/// with the data mutation that earned the audit row), so this
-/// helper never commits or rolls back — it just inserts.
-///
-/// `payload` is hashed and discarded; the request body itself
-/// never lands in audit_log. Pass `None` when there is no
-/// caller-supplied body to hash (e.g. revoke takes a path-only
-/// id; the actor + operation columns already pin the audit
-/// shape).
-///
-/// `resource_kind` and `resource_id` are reserved for future
-/// schema additions — today they're folded into the payload hash
-/// alongside whatever else the caller passes, so callers can
-/// audit-trace a specific row by SHA-ing `(kind, id, body)`
-/// off-line and matching the digest. When the columns land in a
-/// future migration, this helper picks them up without changing
-/// its public signature.
 pub async fn emit<S: Serialize>(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Principal,
@@ -79,9 +41,6 @@ pub async fn emit<S: Serialize>(
     Ok(())
 }
 
-/// Hex SHA-256 of canonical `(kind, id, body)`. Exposed for
-/// callers that want to compute the hash without touching the DB
-/// (tests, off-line audit replay).
 pub fn hash_payload<S: Serialize>(
     resource_kind: &str,
     resource_id: &str,

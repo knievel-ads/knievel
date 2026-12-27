@@ -1,15 +1,3 @@
-//! HTTP server bootstrap.
-//!
-//! Binds `poem` to `cfg.api.bind_addr`, installs SIGTERM/SIGINT
-//! handlers, and runs with poem's graceful-shutdown helper. Drain
-//! and total timeouts come from `ApiConfig` (defaults: 30 s drain,
-//! 60 s total — `REQUIREMENTS.md` § 10.7).
-//!
-//! System endpoints are described via `poem-openapi`; the spec is
-//! served at `/openapi.json` (`API.md` § 5). New API surface is
-//! added by extending `SystemApi` (or composing additional
-//! `OpenApi` impls — Phase 3+ adds them).
-
 use std::error::Error;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -95,21 +83,11 @@ pub async fn run(cfg: Config) -> Result<(), BootError> {
         source,
     })?;
 
-    // Phase 5.10: build_state now returns Result. A fatal DB error
-    // exits before the listener binds — kubelet sees exit(1) and
-    // enters CrashLoopBackOff. The caller (main.rs) does the actual
-    // process::exit(1) so tests can catch Err without killing the
-    // test runner.
     let (state, background) = build_state(&cfg).await?;
     let r = routes();
     let r = mount_admin_ui(r, cfg.admin_ui.static_dir.as_deref());
     let routes = r.data(state);
 
-    // Conditional CORS install — empty `allowed_origins` means
-    // "no admin UI hitting us cross-origin," so the middleware
-    // isn't installed at all (no preflight overhead, no ACAO
-    // header on responses). Same-origin deploys (UI served from
-    // poem's StaticFilesEndpoint at `/admin/`) want this empty.
     let app: poem::endpoint::BoxEndpoint<'static> = match cors_layer(&cfg) {
         Some(cors) => {
             tracing::info!(
@@ -121,12 +99,7 @@ pub async fn run(cfg: Config) -> Result<(), BootError> {
         None => routes.boxed(),
     };
 
-    // Per-request structured logger + x-request-id stamping.
-    // Installed AFTER CORS so the log-line latency reflects the
-    // full request including any preflight handling. Operators
-    // can disable via `logging.request_log_enabled = false` —
-    // useful for hot-path-only fleets that ship per-request
-    // observability via OTel spans instead.
+    // Installed outside CORS, so the logged latency includes the preflight.
     let app: poem::endpoint::BoxEndpoint<'static> = if cfg.logging.request_log_enabled {
         let mw = RequestLog::new(RequestLogConfig {
             skip_paths: std::sync::Arc::new(cfg.logging.request_log_skip_paths.clone()),
@@ -170,21 +143,8 @@ pub async fn run(cfg: Config) -> Result<(), BootError> {
     Ok(())
 }
 
-/// Build the CORS middleware from config, or `None` when
-/// `allowed_origins` is empty (which means "don't install CORS
-/// at all" — see `UI.md` "CORS"). Public so tests can rebuild
-/// the same layer shape against fixture configs.
-///
-/// Header allow/expose lists track the admin-UI surface the SPA
-/// actually uses today: `Authorization` for bearer tokens,
-/// `Content-Type` for JSON/multipart, `Idempotency-Key` for
-/// POST/PATCH replay, `If-Match` for etag-guarded PATCH (when
-/// it lands), and `X-Request-Id` for support correlation
-/// (`UI.md` "Error handling"). Exposed: `ETag`, `Location`,
-/// `X-Request-Id`, `X-Idempotency-Replayed`. `allow_credentials`
-/// is `false` because the SPA uses Authorization headers, not
-/// cookies (`UI.md` "Auth"); keeping it false also removes the
-/// cookie-CSRF surface and the wildcard restriction.
+// Credentials stay off because the admin UI sends a bearer header, and allowing cookies would open
+// the API to CSRF.
 pub fn cors_layer(cfg: &Config) -> Option<Cors> {
     if cfg.api.allowed_origins.is_empty() {
         return None;
@@ -211,10 +171,6 @@ pub fn cors_layer(cfg: &Config) -> Option<Cors> {
     Some(cors)
 }
 
-/// Top-level routes. Phase 2 wires the system OpenAPI service
-/// plus its `/openapi.json` spec endpoint; Phase 3+ adds the
-/// management + decision OpenAPI services as additional
-/// `OpenApiService` mounts.
 pub fn routes() -> Route {
     let api = OpenApiService::new(
         (
@@ -247,28 +203,13 @@ pub fn routes() -> Route {
     Route::new()
         .nest("/", api)
         .at("/openapi.json", spec)
-        // Admin-UI runtime config (Phase 7.4). Registered
-        // BEFORE the Phase 7.11 `StaticFilesEndpoint` mount at
-        // `/admin/` so a `config.json` inside the SPA bundle
-        // can't shadow it. Public, unauthenticated, no secrets.
+        // Registered before the static mount, so a `config.json` in the bundle can't shadow it.
         .at("/admin/config.json", get(admin_ui::config_json))
-        // Public event-tracking endpoints (Phase 3.25).
-        // Unauthenticated; the HMAC signature in the URL is the
-        // authorization (`API.md` § 4).
+        // Unauthenticated because the signature in the URL is the authorization.
         .at("/e/i/:signed", get(crate::event_endpoints::impression))
         .at("/e/c/:signed", get(crate::event_endpoints::click))
 }
 
-/// Mount the admin SPA at `/admin/` from a static directory
-/// when `cfg.admin_ui.static_dir` is set. `index.html`
-/// fallback gives the SPA's client-side router (TanStack
-/// Router) usable history routing — any unknown path under
-/// `/admin/` resolves to `index.html` so a deep-link refresh
-/// to `/admin/orgs/foo/projects/bar` doesn't 404.
-///
-/// Empty / unset `static_dir` → no mount; `/admin/*` returns
-/// 404 (headless API mode). The same image runs both shapes
-/// — Phase 7.11.
 pub fn mount_admin_ui(route: Route, static_dir: Option<&str>) -> Route {
     match static_dir {
         Some(dir) if !dir.is_empty() => {
@@ -321,15 +262,6 @@ fn operator_hint_for_migrate_sqlstate(code: &str) -> Option<&'static str> {
     }
 }
 
-/// Build `AppState` with boot-hygiene fail-fast behaviour.
-///
-/// - `database.url` absent + `required = false` -> warn, return DB-less state.
-/// - `database.url` absent + `required = true` -> fatal `Err`.
-/// - Connect failure -> retry with exponential backoff; exhaust -> `Err`.
-/// - Migration failure -> non-retryable `Err`.
-///
-/// Returns `Result<AppState>` so the test suite can assert `Err` without
-/// actually invoking `process::exit`. The `exit(1)` lives in `main.rs`.
 pub async fn build_state(cfg: &Config) -> Result<(AppState, Background), BootError> {
     let jwt_verifier = crate::auth::jwt::JwtVerifier::new(cfg.auth.jwt.issuers.clone());
     if jwt_verifier.is_enabled() {
@@ -450,10 +382,8 @@ async fn finish_state_with_pool(
     ));
     loops.spawn(rollup::run(pool.clone(), leader_handle.clone()));
 
-    // Snapshot loader runs on EVERY pod (not leader-gated): each pod
-    // keeps its own in-RAM read cache of the decision config, cold-loaded
-    // at boot and refreshed on every `config_version` bump. Without it
-    // the decision path serves `503 snapshot_cold`.
+    // Every instance serves decisions from its own snapshot, so the loader isn't tied to the
+    // leader.
     let snapshot_store = crate::snapshot::SnapshotStore::empty();
     loops.spawn(crate::snapshot::run_loader(
         pool.clone(),
@@ -484,11 +414,7 @@ async fn finish_state_with_pool(
     Ok((state, background))
 }
 
-/// Connect with the same `after_connect` recipe `testlib` uses
-/// (`SET search_path TO knievel, public`) so the `_sqlx_migrations`
-/// tracking table lands inside the `knievel` schema rather than
-/// `public`. Mirrors MIGRATION_RX.md "One-time provisioning"'s
-/// `ALTER ROLE knievel_app SET search_path = ...`.
+// The `search_path` puts sqlx's `_sqlx_migrations` table in the `knievel` schema.
 async fn connect_pool(url: &str, max_connections: u32) -> Result<sqlx::PgPool, DbError> {
     use sqlx::postgres::PgPoolOptions;
     PgPoolOptions::new()
@@ -546,8 +472,6 @@ mod tests {
         assert!(operator_hint_for_migrate_sqlstate("00000").is_none());
     }
 
-    /// Bogus URL + required=true must return Err without blocking on
-    /// retries (attempts=1, backoff=0).
     #[tokio::test]
     async fn build_state_bogus_url_returns_err() {
         use crate::config::{ConnectRetryConfig, DatabaseConfig};
@@ -569,10 +493,9 @@ mod tests {
         assert!(result.is_err(), "expected Err from bogus DB url");
     }
 
-    /// required=false + no URL -> Ok with no pool.
     #[tokio::test]
     async fn build_state_no_url_required_false_ok() {
-        let cfg = Config::default(); // required=false, url=None
+        let cfg = Config::default();
         let result = build_state(&cfg).await;
         assert!(
             result.is_ok(),
@@ -581,7 +504,6 @@ mod tests {
         assert!(result.unwrap().0.db.is_none());
     }
 
-    /// required=true + no URL -> Err.
     #[tokio::test]
     async fn build_state_no_url_required_true_err() {
         use crate::config::DatabaseConfig;

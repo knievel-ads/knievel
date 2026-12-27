@@ -1,23 +1,11 @@
-//! API tests: `POST/GET/DELETE /v1/orgs/{orgId}/tokens`.
-//!
-//! Phase 3.6. Spec refs:
-//!   - `API.md` § 2.2 (Tokens)
-//!   - `AUTH.md` "Opaque Tokens", "Endpoint -> minimum role"
-//!   - `REQUIREMENTS.md` § 7.3 (audit_log writers)
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
 
 struct Fixture {
     db: testlib::db::EphemeralDb,
-    /// Plaintext bearer for `org_a`'s `org-admin` token.
     org_a_admin: String,
-    /// Plaintext bearer for `org_b`'s `org-admin` token.
     org_b_admin: String,
-    /// Plaintext bearer for `org_a`'s `editor` token.
     org_a_editor: String,
 }
 
@@ -47,9 +35,6 @@ async fn seed_org(pool: &sqlx::PgPool, id: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Insert a token row directly (bootstrap path; mirrors what
-/// `knievel-cli seed-demo` will do in Phase 4.2). Returns the
-/// plaintext bearer the test client can present.
 async fn mint_seed_token(
     pool: &sqlx::PgPool,
     tok_id: &str,
@@ -110,7 +95,6 @@ async fn create_token_returns_201_with_plaintext_secret() -> Result<()> {
     assert_eq!(body["scope"], serde_json::json!("org"));
     assert_eq!(body["role"], serde_json::json!("editor"));
 
-    // Audit row exists for the mint.
     let mut tx = testlib::tenant::begin_bound(&f.db.pool, "org_a", None).await?;
     let audit_count: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM knievel.audit_log
@@ -134,7 +118,6 @@ async fn newly_minted_token_authenticates() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Mint an org-admin token.
     let resp = cli
         .post("/v1/orgs/org_a/tokens")
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -149,8 +132,6 @@ async fn newly_minted_token_authenticates() -> Result<()> {
     let body: serde_json::Value = resp.json().await.value().deserialize();
     let new_secret = body["secret"].as_str().unwrap().to_string();
 
-    // Use it to create a project — proves the freshly-minted secret
-    // verifies through the same auth path that gates everything else.
     let resp = cli
         .post("/v1/orgs/org_a/projects")
         .header("Authorization", format!("Bearer {new_secret}"))
@@ -199,7 +180,6 @@ async fn create_token_role_insufficient_for_editor() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Editor token (role < org-admin) cannot mint.
     let resp = cli
         .post("/v1/orgs/org_a/tokens")
         .header("Authorization", format!("Bearer {}", f.org_a_editor))
@@ -249,8 +229,6 @@ async fn list_tokens_excludes_secrets_and_is_tenant_scoped() -> Result<()> {
             Some(true)
         );
     }
-    // Org A sees only its own tokens (org_a_admin and org_a_editor) -
-    // never org_b's.
     let ids: Vec<String> = items
         .iter()
         .map(|i| i["id"].as_str().unwrap().to_string())
@@ -272,7 +250,6 @@ async fn revoke_token_blocks_subsequent_auth() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Mint a fresh org-admin token to revoke.
     let resp = cli
         .post("/v1/orgs/org_a/tokens")
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -288,7 +265,6 @@ async fn revoke_token_blocks_subsequent_auth() -> Result<()> {
     let id = body["id"].as_str().unwrap().to_string();
     let secret = body["secret"].as_str().unwrap().to_string();
 
-    // Confirm it works.
     let resp = cli
         .get("/v1/orgs/org_a/tokens")
         .header("Authorization", format!("Bearer {secret}"))
@@ -296,7 +272,6 @@ async fn revoke_token_blocks_subsequent_auth() -> Result<()> {
         .await;
     resp.assert_status_is_ok();
 
-    // Revoke it.
     let resp = cli
         .delete(format!("/v1/orgs/org_a/tokens/{id}"))
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -304,7 +279,6 @@ async fn revoke_token_blocks_subsequent_auth() -> Result<()> {
         .await;
     resp.assert_status(poem::http::StatusCode::NO_CONTENT);
 
-    // Same token now 401s — auth filters revoked rows at the DB.
     let resp = cli
         .get("/v1/orgs/org_a/tokens")
         .header("Authorization", format!("Bearer {secret}"))
@@ -312,8 +286,6 @@ async fn revoke_token_blocks_subsequent_auth() -> Result<()> {
         .await;
     resp.assert_status(poem::http::StatusCode::UNAUTHORIZED);
 
-    // Second revoke on the same id 404s ("token not found or
-    // already revoked").
     let resp = cli
         .delete(format!("/v1/orgs/org_a/tokens/{id}"))
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -321,7 +293,6 @@ async fn revoke_token_blocks_subsequent_auth() -> Result<()> {
         .await;
     resp.assert_status(poem::http::StatusCode::NOT_FOUND);
 
-    // Audit log records both mint + revoke.
     let mut tx = testlib::tenant::begin_bound(&f.db.pool, "org_a", None).await?;
     let audit_count: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM knievel.audit_log

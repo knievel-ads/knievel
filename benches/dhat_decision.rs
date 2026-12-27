@@ -1,23 +1,3 @@
-//! Heap-profile bench for the decision pure path (Phase 5.9).
-//!
-//! Runs a fixed workload (1k decisions over the standard
-//! 1k-flight @ 100% selectivity fixture, single placement) under
-//! `dhat-rs`'s heap profiler and emits a JSON summary of total
-//! bytes allocated, total alloc count, peak bytes, and peak alloc
-//! count. The orchestrator (`xtask bench-all`) consumes the JSON.
-//!
-//! Wall-clock and instruction counts both ignore allocator
-//! pressure; this bench is the only signal that flags "decision
-//! grew an unexpected `String::from` inside the hot loop." Run
-//! it with the `dhat-heap` feature to swap the global allocator;
-//! without the feature, the bench is a no-op printing zeros so
-//! the orchestrator's call site doesn't break when the feature
-//! is off.
-//!
-//! Run:
-//!
-//!     cargo bench --bench dhat_decision --features dhat-heap
-
 #[cfg(feature = "dhat-heap")]
 use knievel::decisions::decide_pure;
 
@@ -56,8 +36,7 @@ fn workload() {
             false,
         )
         .expect("decide_pure rejected fixture input");
-        // Drop outcome explicitly so the deallocations happen
-        // inside the measurement window.
+        // Dropped here so its deallocations are measured too.
         drop(outcome);
     }
 }
@@ -69,8 +48,6 @@ fn main() {
     let stats = dhat::HeapStats::get();
     drop(profiler);
 
-    // Per-decision averages: dhat counts global heap activity, so
-    // we attribute it to ITERATIONS to get a per-call view.
     let total_blocks = stats.total_blocks;
     let total_bytes = stats.total_bytes;
     let max_blocks = stats.max_blocks;

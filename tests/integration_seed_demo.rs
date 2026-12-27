@@ -1,12 +1,3 @@
-//! Integration test: `knievel-cli seed-demo` populates a working
-//! demo project end-to-end and is idempotent on re-run.
-//!
-//! Phase 4.2. Refs: `REQUIREMENTS.md` § 8 item 4; `AUTH.md` "Local
-//! Development"; `MIGRATION_RX.md` "Local Development for RX
-//! Engineers."
-//!
-//! Skipped (with a warning) when `DATABASE_URL` is not set.
-
 use knievel::cli::seed_demo::{run, SeedDemoArgs};
 use testlib::Result;
 
@@ -28,7 +19,6 @@ async fn seed_demo_seeds_a_decision_ready_project() -> Result<()> {
     })
     .await?;
 
-    // Sanity: every id is non-empty / non-zero.
     assert!(out.org_id.starts_with("org_"));
     assert!(out.project_id.starts_with("pj_"));
     assert!(out.advertiser_id > 0);
@@ -42,9 +32,6 @@ async fn seed_demo_seeds_a_decision_ready_project() -> Result<()> {
     assert!(out.ad_type_id > 0);
     assert!(out.token.starts_with("kvl_dev_org_"));
 
-    // Verify the demo data is wired up correctly: the ad references
-    // the flight which references the campaign which references the
-    // advertiser; and the creative is linked to the ad.
     {
         let mut tx =
             testlib::tenant::begin_bound(&db.pool, &out.org_id, Some(&out.project_id)).await?;
@@ -76,8 +63,6 @@ async fn seed_demo_seeds_a_decision_ready_project() -> Result<()> {
                 .await?;
         assert_eq!(zone_site_id, out.site_id);
 
-        // The bootstrap token is org-scoped + org-admin role and
-        // its id matches the wire-format id_short.
         let id_short = out
             .token
             .split('_')
@@ -95,12 +80,6 @@ async fn seed_demo_seeds_a_decision_ready_project() -> Result<()> {
         tx.rollback().await?;
     }
 
-    // Idempotency: re-running with the same external_ids reuses
-    // every row by external_id. The token column is rotated by
-    // upsert if a fresh `--token` is passed; passing `None`
-    // generates a brand-new bearer (which lands as a new token row
-    // — that's intentional, the previous random token stays
-    // active). We assert the resource ids are unchanged.
     let out2 = run(SeedDemoArgs {
         database_url: db.url.clone(),
         org_external_id: "demo-org".into(),
@@ -119,9 +98,6 @@ async fn seed_demo_seeds_a_decision_ready_project() -> Result<()> {
     assert_eq!(out2.site_id, out.site_id);
     assert_eq!(out2.zone_id, out.zone_id);
 
-    // Idempotency on a supplied --token: re-running with the same
-    // token rotates the secret_hash for that row but doesn't add
-    // a new row.
     let supplied = "kvl_dev_org_seedtok_supplied".to_string();
     let _out3 = run(SeedDemoArgs {
         database_url: db.url.clone(),
@@ -154,12 +130,6 @@ async fn seed_demo_seeds_a_decision_ready_project() -> Result<()> {
     Ok(())
 }
 
-/// Regression for knievel-ads/knievel#31: a project created by an
-/// earlier interrupted run (project row committed, taxonomy tx not)
-/// must be re-seeded, not skipped forever on the `project_was_new`
-/// guard. We simulate the orphan by inserting a bare project row with no
-/// taxonomy, then assert seed-demo re-seeds it and runs to completion
-/// (pre-fix this errored with "lookup Standard priority: no rows").
 #[tokio::test]
 async fn seed_demo_reseeds_orphaned_project() -> Result<()> {
     if std::env::var("DATABASE_URL").is_err() {
@@ -169,7 +139,6 @@ async fn seed_demo_reseeds_orphaned_project() -> Result<()> {
 
     let db = testlib::db::ephemeral().await?;
 
-    // First run establishes the org (its demo-project is irrelevant here).
     let base = run(SeedDemoArgs {
         database_url: db.url.clone(),
         org_external_id: "demo-org".into(),
@@ -179,9 +148,6 @@ async fn seed_demo_reseeds_orphaned_project() -> Result<()> {
     })
     .await?;
 
-    // Simulate the orphan: a bare project row with no taxonomy, as an
-    // interrupted run would leave (project committed before the taxonomy
-    // tx). Inserted directly, bound to the org.
     {
         let mut tx = testlib::tenant::begin_bound(&db.pool, &base.org_id, None).await?;
         sqlx::query(
@@ -194,9 +160,6 @@ async fn seed_demo_reseeds_orphaned_project() -> Result<()> {
         tx.commit().await?;
     }
 
-    // Pre-fix: project_was_new == false -> taxonomy seeding skipped ->
-    // lookup_default_taxonomy errors. Post-fix: taxonomy_seeded() == false
-    // -> re-seed -> run completes.
     let out = run(SeedDemoArgs {
         database_url: db.url.clone(),
         org_external_id: "demo-org".into(),

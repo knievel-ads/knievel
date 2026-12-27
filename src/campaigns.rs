@@ -1,10 +1,3 @@
-//! Campaigns — `/v1/projects/{projectId}/campaigns`.
-//!
-//! Phase 3.9. Same handler shape as `advertisers`; campaigns
-//! carry an `advertiser_id` FK to `advertisers`.
-//!
-//! Spec refs: `API.md` § 3.2.
-
 use poem::web::Data;
 use poem_openapi::{
     param::{Path, Query},

@@ -1,24 +1,3 @@
-//! Leader election via `pg_try_advisory_lock`.
-//!
-//! Phase 3.22. The partition manager (3.23), rollup compute
-//! (3.24), and idempotency-key reaper (3.5 follow-up) all need
-//! exactly one process running them at a time. Postgres
-//! advisory locks give us the cheapest possible distributed
-//! lock — no Zookeeper, no etcd, just a SQL `bool` per process.
-//!
-//! Design:
-//! - One dedicated connection per knievel process — the lock is
-//!   tied to the session, so a connection drop releases it
-//!   automatically.
-//! - `pg_try_advisory_lock` returns immediately rather than
-//!   blocking; on `false` we sleep and retry.
-//! - A watchdog enforces "must complete a maintenance run every
-//!   N hours" — if the periodic-jobs scheduler hasn't ticked
-//!   within the budget, the process exits, freeing the lock for
-//!   another instance.
-//!
-//! Spec: `REQUIREMENTS.md` § 7.5.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -34,19 +13,11 @@ enum LeaderError {
     WatchdogExpired,
 }
 
-/// Advisory-lock id. Same constant across every knievel
-/// instance so they all race for the same lock. Pulled out as
-/// a constant so future locks (e.g. one per project for
-/// per-project maintenance) can pick non-conflicting ids.
-pub const LEADER_LOCK_ID: i64 = 0x4B6E_4C65_6164_722E; // "KnLeadr."
+// Every instance races for this one id, so any other lock needs a different one.
+pub const LEADER_LOCK_ID: i64 = 0x4B6E_4C65_6164_722E;
 
-/// Default watchdog deadline. If the scheduler hasn't recorded
-/// a tick in 4 hours, the process exits.
 pub const WATCHDOG_BUDGET: Duration = Duration::from_secs(4 * 60 * 60);
 
-/// Cloneable handle. `is_leader()` reads a cheap atomic; the
-/// underlying lock state lives on the dedicated connection
-/// inside the LeaderTask.
 #[derive(Clone, Default)]
 pub struct LeaderHandle {
     is_leader: Arc<AtomicBool>,
@@ -60,8 +31,6 @@ impl LeaderHandle {
     pub fn is_leader(&self) -> bool {
         self.is_leader.load(Ordering::Acquire)
     }
-    /// Periodic-jobs scheduler calls this on every successful
-    /// tick. The watchdog reads it to enforce the deadline.
     pub fn record_tick(&self) {
         let mut g = self
             .last_tick
@@ -77,8 +46,6 @@ impl LeaderHandle {
     }
 }
 
-/// Acquire the advisory lock against `conn`. Returns true if
-/// we got it; false if another instance already holds it.
 pub async fn try_acquire(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     let row = sqlx::query("SELECT pg_try_advisory_lock($1) AS got")
         .bind(LEADER_LOCK_ID)
@@ -88,8 +55,6 @@ pub async fn try_acquire(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     Ok(got)
 }
 
-/// Release the advisory lock. Idempotent — releases nothing if
-/// we never held it.
 pub async fn release(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(LEADER_LOCK_ID)
@@ -98,12 +63,6 @@ pub async fn release(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Spawn the leader task. Holds a dedicated connection,
-/// races for the lock, and toggles `handle.is_leader` while
-/// holding it. The watchdog runs as a sibling task — if the
-/// scheduler hasn't ticked within `WATCHDOG_BUDGET`, this task
-/// drops the lock and the process exits so another instance
-/// can take over.
 pub async fn run(pool: PgPool, handle: LeaderHandle) {
     loop {
         if let Err(e) = run_one_session(&pool, &handle).await {
@@ -120,12 +79,8 @@ async fn run_one_session(pool: &PgPool, handle: &LeaderHandle) -> Result<(), Lea
         if try_acquire(&mut conn).await? {
             tracing::info!("became leader");
             handle.is_leader.store(true, Ordering::Release);
-            // Record a synthetic tick at lock acquisition so the
-            // watchdog has a starting deadline before any
-            // scheduler tick lands.
+            // The watchdog needs a deadline before the scheduler's first tick.
             handle.record_tick();
-            // Hold the lock as long as the connection stays
-            // alive AND the watchdog is satisfied.
             loop {
                 sleep(Duration::from_secs(30)).await;
                 if handle.idle_for() > WATCHDOG_BUDGET {
@@ -139,12 +94,10 @@ async fn run_one_session(pool: &PgPool, handle: &LeaderHandle) -> Result<(), Lea
                     handle.is_leader.store(false, Ordering::Release);
                     return Err(LeaderError::WatchdogExpired);
                 }
-                // Cheap liveness check — if the connection died
-                // the SELECT errors and we drop out to retry.
+                // This fails once the connection has died, and the advisory lock died with it.
                 sqlx::query("SELECT 1").fetch_one(&mut *conn).await?;
             }
         } else {
-            // Another instance holds the lock. Sleep and retry.
             sleep(Duration::from_secs(5)).await;
         }
     }
@@ -170,7 +123,6 @@ mod tests {
 
     #[test]
     fn lock_id_is_stable_constant() {
-        // Smoke test against accidental reformatting.
         assert_eq!(LEADER_LOCK_ID, 0x4B6E_4C65_6164_722E);
     }
 }

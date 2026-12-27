@@ -1,9 +1,3 @@
-//! API tests: ads (inline-creative variant only).
-//!
-//! Phase 3.11. The library-reference variant lands in 3.28.
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
@@ -117,7 +111,6 @@ async fn ad_inline_create_round_trip_and_cross_tenant() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Create with default weight.
     let resp = cli
         .post("/v1/projects/pj_a/ads")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -134,7 +127,6 @@ async fn ad_inline_create_round_trip_and_cross_tenant() -> Result<()> {
     assert_eq!(body["creative_id"].as_i64(), Some(f.creative_id));
     assert!(body["ad_library_item_id"].is_null());
 
-    // PATCH weight.
     let resp = cli
         .patch(format!("/v1/projects/pj_a/ads/{id}"))
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -145,7 +137,6 @@ async fn ad_inline_create_round_trip_and_cross_tenant() -> Result<()> {
     let body: serde_json::Value = resp.json().await.value().deserialize();
     assert_eq!(body["weight"].as_i64(), Some(50));
 
-    // Cross-tenant get → 403.
     let resp = cli
         .get(format!("/v1/projects/pj_a/ads/{id}"))
         .header("Authorization", format!("Bearer {}", f.pj_b_editor))
@@ -153,7 +144,6 @@ async fn ad_inline_create_round_trip_and_cross_tenant() -> Result<()> {
         .await;
     resp.assert_status(poem::http::StatusCode::FORBIDDEN);
 
-    // Bad FK → 422.
     let resp = cli
         .post("/v1/projects/pj_a/ads")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))

@@ -1,8 +1,3 @@
-//! System endpoints: `/healthz`, `/readyz`, `/version`. Annotated
-//! with `poem-openapi` so the `/openapi.json` spec describes them.
-//! Unauthenticated by default; operators can put them behind a
-//! reverse proxy if access control is needed (`API.md` § 5).
-
 use poem::web::Data;
 use poem_openapi::{
     payload::{Json, PlainText},
@@ -12,11 +7,6 @@ use poem_openapi::{
 use crate::api_tags::ApiTags;
 use crate::state::AppState;
 
-/// OpenAPI schema version. Lives separately from the package
-/// version because the spec compatibility model is additive
-/// (`REQUIREMENTS.md` § 6.4) and may evolve at a different cadence
-/// than the binary itself. v0 sits at `0.0` until a tagged release
-/// pins it.
 pub const SCHEMA_VERSION: &str = "0.0";
 
 const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -116,11 +106,6 @@ impl SystemApi {
     }
 }
 
-/// Materialize the `/version` auth block from `AppState`. Opaque
-/// tokens are always available (the `api_tokens` table is in every
-/// deployment); JWT mode is advertised when the config carries one or
-/// more issuer policies. Empty `auth.issuers` means "no JWT issuers
-/// configured" — pure-opaque deployments serve a legitimate empty array.
 fn build_auth_block(state: &AppState) -> AuthBlock {
     let policies = state.jwt_verifier.policies();
     let mut modes = vec!["opaque".to_string()];
@@ -130,9 +115,6 @@ fn build_auth_block(state: &AppState) -> AuthBlock {
     let issuers = policies
         .iter()
         .map(|p| {
-            // `claim_mapping(<n>)` when the issuer derives the principal
-            // from standard claims (e.g. k8s SA tokens); otherwise the
-            // verbatim claim name (default `knievel`).
             let claim_source = if p.claim_mapping.rules.is_empty() {
                 p.claim.clone()
             } else {
@@ -192,8 +174,6 @@ mod tests {
         assert_eq!(body["schema"], serde_json::json!(SCHEMA_VERSION));
         assert!(body.get("git_sha").is_some());
         assert!(body.get("build_timestamp").is_some());
-        // Phase 3.27: opaque mode is always advertised; JWT
-        // mode is conditional and absent in the no-issuer case.
         let modes = body["auth"]["modes"]
             .as_array()
             .expect("auth.modes is an array");

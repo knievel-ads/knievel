@@ -1,17 +1,3 @@
-//! Flights — `/v1/projects/{projectId}/flights`.
-//!
-//! Phase 3.9. Same handler shape as campaigns; flights carry a
-//! `campaign_id` FK plus three int64[] arrays for inventory
-//! targeting (`site_ids`, `zone_ids`, `ad_types`) and an optional
-//! date window.
-//!
-//! Spec refs: `API.md` § 3.3.
-
-// Flight is a wide struct (10+ fields), so each ApiResponse
-// variant carrying `Json<Flight>` is large compared to the
-// error-envelope variants. Boxing for one allocation per
-// response isn't worth obscuring the typed handler return.
-
 use poem::web::Data;
 use poem_openapi::{
     param::{Path, Query},
@@ -224,7 +210,6 @@ impl FlightsApi {
         let pj = project_id.0;
         let req = body.0;
 
-        // ad_types must be non-empty per API.md § 3.3.
         if req.ad_types.is_empty() {
             return CreateResp::BadRequest(Json(err(
                 "ad_types_required",
@@ -241,8 +226,6 @@ impl FlightsApi {
             Err(e) => return forbid(CreateResp::Forbidden, e),
         };
 
-        // Parse start/end_date as timestamptz at the SQL layer to
-        // avoid pulling in chrono. NULL stays NULL.
         let sql = format!(
             "INSERT INTO knievel.flights
                  (org_id, project_id, campaign_id, external_id, name, priority_id,
@@ -479,9 +462,6 @@ impl FlightsApi {
             Some(p) => p,
             None => return BatchResp::Internal(Json(err("no_db", "no database configured"))),
         };
-        // Pre-validate ad_types non-empty per `API.md` § 3.3 BEFORE
-        // touching the DB — these are validation_failed, not
-        // FK/unique violations.
         for (idx, row) in req.items.iter().enumerate() {
             if row.ad_types.is_empty() {
                 return BatchResp::PartialFailure(Json(BatchErrorEnvelope::partial_failure(

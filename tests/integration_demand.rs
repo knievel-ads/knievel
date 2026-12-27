@@ -1,12 +1,3 @@
-//! Integration test: demand-chain + inventory + taxonomy tables
-//! enforce per-project RLS isolation.
-//!
-//! Phase 3.7. One round-trip per resource: insert under project A,
-//! confirm invisibility from project B's session and WITH CHECK
-//! rejection of a wrong-project insert.
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use testlib::tenant::begin_bound;
 use testlib::Result;
 
@@ -19,14 +10,9 @@ async fn rls_isolates_demand_inventory_taxonomy_across_projects() -> Result<()> 
 
     let db = testlib::db::ephemeral().await?;
 
-    // Two orgs, one project each.
     seed_org_and_project(&db.pool, "org_a", "pj_a").await?;
     seed_org_and_project(&db.pool, "org_b", "pj_b").await?;
 
-    // Insert one row of each project-scoped resource under
-    // (org_a, pj_a). begin_bound(org, project) sets both GUCs
-    // so the RLS policies (which key on knievel.project_id) let
-    // the writes through.
     {
         let mut tx = begin_bound(&db.pool, "org_a", Some("pj_a")).await?;
         sqlx::query(
@@ -111,7 +97,6 @@ async fn rls_isolates_demand_inventory_taxonomy_across_projects() -> Result<()> 
         tx.commit().await?;
     }
 
-    // From pj_b's session, every project-scoped table reports zero rows.
     let tables = [
         "advertisers",
         "campaigns",
@@ -136,8 +121,6 @@ async fn rls_isolates_demand_inventory_taxonomy_across_projects() -> Result<()> 
         tx.rollback().await?;
     }
 
-    // WITH CHECK rejects a wrong-project write (bound to pj_b,
-    // try to insert into pj_a).
     {
         let mut tx = begin_bound(&db.pool, "org_a", Some("pj_b")).await?;
         let r = sqlx::query(

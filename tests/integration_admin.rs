@@ -1,11 +1,3 @@
-//! Integration test: `knievel-cli admin create-org` provisions a
-//! tenant idempotently and mints a usable org-admin token, without
-//! seeding any demo project / advertiser / campaign / flight / ad /
-//! creative / site / zone rows.
-//!
-//! Skipped (with a warning) when `DATABASE_URL` is not set; CI's
-//! Postgres service container provides this.
-
 use knievel::cli::admin::{create_org, CreateOrgArgs};
 use testlib::Result;
 
@@ -34,7 +26,6 @@ async fn admin_create_org_provisions_tenant_without_demo_fixture() -> Result<()>
     {
         let mut tx = testlib::tenant::begin_bound(&db.pool, &out.org_id, None).await?;
 
-        // The org row exists with the supplied display name.
         let org_name: String =
             sqlx::query_scalar("SELECT name FROM knievel.organizations WHERE id = $1")
                 .bind(&out.org_id)
@@ -42,7 +33,6 @@ async fn admin_create_org_provisions_tenant_without_demo_fixture() -> Result<()>
                 .await?;
         assert_eq!(org_name, "Real X");
 
-        // Exactly one bootstrap token row exists and is org-admin scoped.
         let (token_scope, token_role, token_name): (String, String, String) =
             sqlx::query_as("SELECT scope, role, name FROM knievel.api_tokens WHERE org_id = $1")
                 .bind(&out.org_id)
@@ -52,8 +42,6 @@ async fn admin_create_org_provisions_tenant_without_demo_fixture() -> Result<()>
         assert_eq!(token_role, "org-admin");
         assert_eq!(token_name, "create-org bootstrap");
 
-        // No demo-fixture rows landed: the production-shaped path
-        // touches `organizations` and `api_tokens` only.
         let project_count: i64 =
             sqlx::query_scalar("SELECT count(*)::bigint FROM knievel.projects WHERE org_id = $1")
                 .bind(&out.org_id)
@@ -64,9 +52,6 @@ async fn admin_create_org_provisions_tenant_without_demo_fixture() -> Result<()>
         tx.rollback().await?;
     }
 
-    // Idempotency: re-running with the same external_id reuses the
-    // existing org row and rotates a freshly-supplied token rather
-    // than inserting a second row.
     let supplied = "kvl_dev_org_rxbootp_supplied".to_string();
     let out2 = create_org(CreateOrgArgs {
         database_url: db.url.clone(),
@@ -83,8 +68,6 @@ async fn admin_create_org_provisions_tenant_without_demo_fixture() -> Result<()>
     {
         let mut tx = testlib::tenant::begin_bound(&db.pool, &out.org_id, None).await?;
 
-        // Display name is preserved verbatim — operator-edited names
-        // aren't clobbered by subsequent create-org invocations.
         let org_name: String =
             sqlx::query_scalar("SELECT name FROM knievel.organizations WHERE id = $1")
                 .bind(&out.org_id)
@@ -92,9 +75,6 @@ async fn admin_create_org_provisions_tenant_without_demo_fixture() -> Result<()>
                 .await?;
         assert_eq!(org_name, "Real X");
 
-        // The supplied token rotated the hash on its row; the
-        // randomly-generated first token is still in place too,
-        // matching seed-demo's behaviour for unsupplied tokens.
         let token_count: i64 =
             sqlx::query_scalar("SELECT count(*)::bigint FROM knievel.api_tokens WHERE org_id = $1")
                 .bind(&out.org_id)
@@ -108,8 +88,6 @@ async fn admin_create_org_provisions_tenant_without_demo_fixture() -> Result<()>
         tx.rollback().await?;
     }
 
-    // A second invocation with the same supplied token rotates the
-    // hash on the existing row rather than inserting a duplicate.
     let _out3 = create_org(CreateOrgArgs {
         database_url: db.url.clone(),
         external_id: "rx".into(),
@@ -129,7 +107,6 @@ async fn admin_create_org_provisions_tenant_without_demo_fixture() -> Result<()>
         tx.rollback().await?;
     }
 
-    // Different external_ids derive distinct org ids.
     let other = create_org(CreateOrgArgs {
         database_url: db.url.clone(),
         external_id: "acme-corp".into(),

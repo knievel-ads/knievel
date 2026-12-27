@@ -1,11 +1,3 @@
-//! API tests: campaigns + flights happy path + cross-tenant.
-//!
-//! Phase 3.9. Lean coverage — the deeper contract (idempotency,
-//! batch-upsert, etag) lives in `api_advertisers.rs` and applies
-//! by construction since these handlers share the same shape.
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
@@ -14,8 +6,6 @@ struct Fixture {
     db: testlib::db::EphemeralDb,
     pj_a_editor: String,
     pj_b_editor: String,
-    /// Advertiser id seeded under pj_a so campaign tests have a
-    /// valid FK target.
     advertiser_a: i64,
 }
 
@@ -94,7 +84,6 @@ async fn campaign_create_round_trip_and_cross_tenant() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Create.
     let resp = cli
         .post("/v1/projects/pj_a/campaigns")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -109,7 +98,6 @@ async fn campaign_create_round_trip_and_cross_tenant() -> Result<()> {
     let id = body["id"].as_i64().unwrap();
     assert_eq!(body["advertiser_id"].as_i64(), Some(f.advertiser_a));
 
-    // GET.
     let resp = cli
         .get(format!("/v1/projects/pj_a/campaigns/{id}"))
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -117,7 +105,6 @@ async fn campaign_create_round_trip_and_cross_tenant() -> Result<()> {
         .await;
     resp.assert_status_is_ok();
 
-    // Cross-tenant.
     let resp = cli
         .get(format!("/v1/projects/pj_a/campaigns/{id}"))
         .header("Authorization", format!("Bearer {}", f.pj_b_editor))
@@ -127,7 +114,6 @@ async fn campaign_create_round_trip_and_cross_tenant() -> Result<()> {
     let err: serde_json::Value = resp.json().await.value().deserialize();
     assert_eq!(err["error"]["code"], serde_json::json!("wrong_tenant"));
 
-    // Bad FK → 422 fk_not_found.
     let resp = cli
         .post("/v1/projects/pj_a/campaigns")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -151,7 +137,6 @@ async fn flight_create_with_arrays_and_validation() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Need a campaign first.
     let resp = cli
         .post("/v1/projects/pj_a/campaigns")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -164,7 +149,6 @@ async fn flight_create_with_arrays_and_validation() -> Result<()> {
     let body: serde_json::Value = resp.json().await.value().deserialize();
     let campaign_id = body["id"].as_i64().unwrap();
 
-    // Empty ad_types → 400.
     let resp = cli
         .post("/v1/projects/pj_a/flights")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -180,7 +164,6 @@ async fn flight_create_with_arrays_and_validation() -> Result<()> {
     let err: serde_json::Value = resp.json().await.value().deserialize();
     assert_eq!(err["error"]["code"], serde_json::json!("ad_types_required"));
 
-    // Happy path with arrays.
     let resp = cli
         .post("/v1/projects/pj_a/flights")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -200,7 +183,6 @@ async fn flight_create_with_arrays_and_validation() -> Result<()> {
     assert_eq!(body["zone_ids"], serde_json::json!([]));
     assert_eq!(body["ad_types"], serde_json::json!([16, 17]));
 
-    // Cross-tenant.
     let resp = cli
         .get(format!("/v1/projects/pj_a/flights/{id}"))
         .header("Authorization", format!("Bearer {}", f.pj_b_editor))

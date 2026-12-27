@@ -1,11 +1,3 @@
-//! Integration test: the snapshot loader reads every project's decision
-//! config across tenants — via the BYPASSRLS `knievel_loader` role — into
-//! the in-RAM snapshot. A plain pool read would see zero rows here (every
-//! table is FORCE'd RLS with no tenant GUC bound), so a populated snapshot
-//! is itself proof the cross-tenant loader path works.
-//!
-//! Skipped (with a warning) when `DATABASE_URL` is not set.
-
 use knievel::cli::seed_demo::{run, SeedDemoArgs};
 use knievel::snapshot::load_snapshot;
 use testlib::Result;
@@ -28,8 +20,6 @@ async fn load_snapshot_reads_seeded_project_across_tenants() -> Result<()> {
     })
     .await?;
 
-    // No tenant GUC is bound here — the loader reads across all tenants
-    // through the BYPASSRLS role.
     let snap = load_snapshot(db.pool.clone()).await?;
 
     let proj = snap

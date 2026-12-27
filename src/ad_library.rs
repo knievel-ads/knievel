@@ -1,15 +1,3 @@
-//! Ad Library — `/v1/orgs/{orgId}/ad-library/items`.
-//!
-//! Phase 3.28. Org-scoped catalog of reusable creatives. Project
-//! Ads reference items via `ads.ad_library_item_id` (column
-//! reserved in `migrations/0006_demand.sql` so this is purely
-//! additive). Library references resolve through the in-memory
-//! snapshot at decision time — updating an item updates all
-//! referencing ads after the next snapshot swap (`API.md` §
-//! 2.4).
-//!
-//! Spec refs: `API.md` § 2.4, `REQUIREMENTS.md` § 5.1.
-
 use poem::web::Data;
 use poem_openapi::{param::Path, payload::Json, ApiResponse, Object, OpenApi};
 

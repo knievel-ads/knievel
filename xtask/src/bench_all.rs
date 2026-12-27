@@ -1,26 +1,3 @@
-//! `xtask bench-all` — comprehensive decision-bench orchestrator
-//! (Phase 5.9). Runs the criterion + iai-callgrind + dhat suite,
-//! captures host fingerprint via `xtask bench-env`, assembles
-//! `bench/results/v<MAJ>.<MIN>.json` matching
-//! `bench/results/SCHEMA.md`, and refreshes the corresponding
-//! `.md` entry from a template.
-//!
-//! Designed for **Claude Code cloud sessions** — there is no CI
-//! integration. Operator/agent runs `cargo xtask bench-all` once
-//! per release branch; the captured JSON is the canonical
-//! historical record. Re-running on the same workspace version
-//! overwrites the in-progress entry idempotently.
-//!
-//! Optional `--against <prev>` reads
-//! `bench/results/v<prev>.json` and prints a regression diff
-//! table (instructions, wall-clock, allocs). Output is for
-//! pasting into the commit message; not a hard fail.
-//!
-//! The bench section's contract is documented in `TESTING.md`
-//! § 8 and `bench/results/SCHEMA.md`. Don't add or rename
-//! signal keys here without updating both — the JSON shape
-//! is what makes v<X+1> diff cleanly against v<X>.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -126,12 +103,6 @@ pub fn run(args: Args) -> Result<(), XtaskError> {
     Ok(())
 }
 
-// ---------- workspace version ----------
-
-/// Reads `version` from `[workspace.package]` and returns the
-/// `<major>.<minor>` slice. Bench results are tracked at minor
-/// granularity (`v0.1`, `v0.2`, ...); patch versions roll up
-/// into the same file.
 fn read_workspace_minor() -> Result<String, XtaskError> {
     let raw =
         fs::read_to_string("Cargo.toml").map_err(|e| XtaskError::step("read Cargo.toml", e))?;
@@ -159,13 +130,8 @@ fn md_results_path(minor: &str) -> PathBuf {
     PathBuf::from(format!("bench/results/v{minor}.md"))
 }
 
-// ---------- criterion ----------
-
 fn run_criterion(bench: &str) -> Result<(), XtaskError> {
-    // `--noplot` skips HTML/PDF generation, which `--quick`'s
-    // single-sample runs trip on (criterion's plotters_backend
-    // panics when fed a 1-element slice). The estimates.json
-    // file we read for stats is independent of plot output.
+    // Criterion's plotter panics on the one-element samples that `--quick` makes.
     let status = Command::new("cargo")
         .args(["bench", "--bench", bench, "--", "--quick", "--noplot"])
         .status()
@@ -178,10 +144,6 @@ fn run_criterion(bench: &str) -> Result<(), XtaskError> {
     Ok(())
 }
 
-/// Walk `target/criterion/<group>/<bench>/new/estimates.json`
-/// for every bench under a top-level group. Falls back to
-/// looking for the bench by name at the top level if no group
-/// directory exists.
 fn collect_criterion_stats(bench: &str) -> Result<Value, XtaskError> {
     let root = PathBuf::from("target/criterion");
     let mut out = BTreeMap::<String, Value>::new();
@@ -242,7 +204,6 @@ fn walk_criterion_dir(
                 }),
             );
         } else {
-            // Recurse one level: criterion's group dirs hold per-bench dirs.
             let next_prefix = if prefix.is_empty() {
                 name.to_string()
             } else {
@@ -254,13 +215,8 @@ fn walk_criterion_dir(
     Ok(())
 }
 
-// ---------- iai-callgrind ----------
-
 fn run_iai(bench: &str) -> Result<(), XtaskError> {
-    // `--save-summary` writes per-bench summary.json files under
-    // target/iai/.../<name>/summary.json. Without it, only raw
-    // callgrind.out + a text log are produced and the orchestrator
-    // can't extract the headline counters cleanly.
+    // Without `--save-summary` there is no summary.json to read.
     let status = Command::new("cargo")
         .args(["bench", "--bench", bench, "--", "--save-summary"])
         .status()
@@ -273,10 +229,6 @@ fn run_iai(bench: &str) -> Result<(), XtaskError> {
     Ok(())
 }
 
-/// iai-callgrind writes `target/iai/...callgrind.out` files plus
-/// per-bench summary files. The summary lives at
-/// `target/iai/<crate>/<bench>/<group>/<name>/<id>/summary.json`
-/// for v0.16.x. Walk the tree and pull the headline counters.
 fn collect_iai_stats() -> Result<Value, XtaskError> {
     let root = PathBuf::from("target/iai");
     let mut out = BTreeMap::<String, Value>::new();
@@ -303,8 +255,6 @@ fn walk_iai_dir(
                 .map_err(|e| XtaskError::step(format!("read {}", path.display()), e))?;
             let parsed: Value = serde_json::from_str(&raw)
                 .map_err(|e| XtaskError::step(format!("parse {}", path.display()), e))?;
-            // Re-key by the summary's `function_name` if present,
-            // fall back to the parent dir name.
             let key = parsed
                 .pointer("/function_name")
                 .and_then(|v| v.as_str())
@@ -316,12 +266,7 @@ fn walk_iai_dir(
                         .unwrap_or("unknown")
                         .to_string()
                 });
-            // iai-callgrind 0.16 nests headline counters at
-            // `profiles[0].summaries.parts[0].metrics_summary.Callgrind.<event>.metrics.Both[0].Int`.
-            // Pull the canonical event set (instructions, data ref
-            // counts, cache misses, cycles). Future iai-callgrind
-            // versions may flatten this — when that happens, update
-            // SCHEMA.md and this extractor in lockstep.
+            // This path is where iai-callgrind 0.16 puts the counters.
             let cg = parsed.pointer("/profiles/0/summaries/parts/0/metrics_summary/Callgrind");
             let mut events = serde_json::Map::new();
             if let Some(cg) = cg {
@@ -341,9 +286,7 @@ fn walk_iai_dir(
                     "RamHits",
                     "TotalRW",
                 ] {
-                    // Two shapes — fresh run (no baseline) reports
-                    // `metrics.Left.Int`; rerun against a baseline
-                    // reports `metrics.Both[0].Int`. Try both.
+                    // A first run reports `Left`; a rerun against a baseline reports `Both`.
                     let left = cg
                         .pointer(&format!("/{ev}/metrics/Left/Int"))
                         .and_then(|v| v.as_i64());
@@ -360,8 +303,6 @@ fn walk_iai_dir(
     }
     Ok(())
 }
-
-// ---------- dhat ----------
 
 fn run_dhat() -> Result<Value, XtaskError> {
     let output = Command::new("cargo")
@@ -404,8 +345,6 @@ fn collect_dhat_stats() -> Result<Value, XtaskError> {
         fs::read_to_string(&p).map_err(|e| XtaskError::step(format!("read {}", p.display()), e))?;
     serde_json::from_str(&raw).map_err(|e| XtaskError::step(format!("parse {}", p.display()), e))
 }
-
-// ---------- regression diff ----------
 
 fn load_results(minor: &str) -> Result<Value, XtaskError> {
     let p = json_results_path(minor);
@@ -503,15 +442,7 @@ fn diff_section(
     }
 }
 
-// ---------- markdown entry ----------
-
 fn refresh_md_entry(path: &PathBuf, captured: &Value) -> Result<(), XtaskError> {
-    // We don't overwrite the existing v<X>.md verbatim; v0.1.md
-    // was hand-written and carries the methodology section.
-    // Instead, we replace the §§ 2.3 (iai), 2.4 (dhat) sections
-    // with auto-generated tables and append the schema/JSON
-    // pointer if missing. If the file doesn't exist (future
-    // versions), we synthesize one from the template below.
     let template = format!(
         "# Bench results — knievel v{}\n\n\
          Auto-generated by `cargo xtask bench-all` (Phase 5.9).\n\
@@ -586,11 +517,6 @@ fn refresh_md_entry(path: &PathBuf, captured: &Value) -> Result<(), XtaskError> 
         return Ok(());
     }
 
-    // For an existing v0.1.md (hand-authored), append a sentinel-
-    // delimited "auto-generated tail" if not already present.
-    // The hand-written sections stay untouched; the auto block
-    // is overwritten on each run. This keeps v0.1.md's prose
-    // intact while letting the JSON companion stay canonical.
     let body = fs::read_to_string(path)
         .map_err(|e| XtaskError::step(format!("read {}", path.display()), e))?;
     let begin = "<!-- BENCH_AUTO_BEGIN -->";
@@ -642,7 +568,6 @@ fn refresh_md_entry(path: &PathBuf, captured: &Value) -> Result<(), XtaskError> 
     );
 
     let new_body = if let (Some(b), Some(e)) = (body.find(begin), body.find(end)) {
-        // Replace the existing auto block in place.
         let mut s = body[..b].to_string();
         s.push_str(auto_block.trim_start_matches('\n'));
         s.push_str(&body[e + end.len()..]);

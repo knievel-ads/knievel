@@ -1,64 +1,29 @@
-//! Ad selection algorithm.
-//!
-//! Phase 3.15. Pure-Rust, no DB. Operates over in-memory snapshot
-//! shapes that the snapshot loader (Phase 3.17) will populate.
-//! The decision endpoint (Phase 3.18) wires this onto a request
-//! context and the snapshot.
-//!
-//! Spec: `REQUIREMENTS.md` § 6.1 — selection is seven steps:
-//!
-//!   1. Filter to flights active at request time (date window).
-//!   2. Filter to ads matching `siteId`/`zoneIds`/`adTypes`.
-//!   3. Apply `force.*` overrides (debug only).
-//!   4. Apply `block.*` exclusions.
-//!   5. Group by priority tier; highest non-empty tier wins.
-//!   6. Within tier: weighted random by ad weight.
-//!   7. Mint HMAC-signed click and impression URLs.
-//!
-//! Steps 1, 2, 4, 5, 6 live here. Step 3 (force) is a handler
-//! concern (audit, role gate). Step 7 (HMAC) lives in `hmac.rs`
-//! (Phase 3.16).
-
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-/// One row out of the flight side of the snapshot. Field set is
-/// the strict minimum needed for selection — when the snapshot
-/// (Phase 3.17) lands it will use a richer struct that converts
-/// into this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Flight {
     pub id: i64,
     pub campaign_id: i64,
     pub advertiser_id: i64,
     pub priority_tier: i32,
-    /// Inclusive start, in epoch millis. `None` means "no lower
-    /// bound" (always-on).
     pub start_ms: Option<i64>,
-    /// Inclusive end. `None` means "no upper bound."
     pub end_ms: Option<i64>,
-    /// Empty = "any site in the project."
     pub site_ids: Vec<i64>,
     pub zone_ids: Vec<i64>,
     pub ad_types: Vec<i64>,
     pub is_active: bool,
 }
 
-/// One row out of the ad side of the snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ad {
     pub id: i64,
     pub flight_id: i64,
-    /// The creative this ad serves. `None` for ads with no creative
-    /// attached yet. Carried so the decision handler can name the
-    /// creative (and render it) without a second round-trip — the
-    /// selection algorithm itself doesn't read it.
     pub creative_id: Option<i64>,
     pub weight: i32,
     pub is_active: bool,
 }
 
-/// Request context driving the filter step.
 #[derive(Clone, Debug, Default)]
 pub struct Placement {
     pub site_id: i64,
@@ -67,8 +32,6 @@ pub struct Placement {
     pub count: u32,
 }
 
-/// `block.*` exclusions from the request body. All ids are
-/// project-scoped.
 #[derive(Clone, Debug, Default)]
 pub struct BlockSet {
     pub creative_ids: Vec<i64>,
@@ -76,19 +39,12 @@ pub struct BlockSet {
     pub campaign_ids: Vec<i64>,
 }
 
-/// One eligible ad after filter+priority+block, before weighted
-/// random.
 #[derive(Clone, Debug)]
 pub struct Candidate<'a> {
     pub ad: &'a Ad,
     pub flight: &'a Flight,
 }
 
-/// Step 1 + 2 + 4: filter flights by date window and placement
-/// targeting, then ads by `is_active`, then exclude blocked
-/// advertisers/campaigns. (Creative-level blocks are evaluated
-/// at the decision-handler boundary because the snapshot's ad
-/// row carries `creative_id` only at the consumer, not here.)
 pub fn filter<'a>(
     flights: &'a [Flight],
     ads: &'a [Ad],
@@ -120,9 +76,6 @@ pub fn filter<'a>(
     out
 }
 
-/// Step 5: keep only the highest non-empty priority tier. Lower
-/// numeric tier = higher priority (matches the v0 default
-/// `house=1, standard=2, backfill=3` ordering).
 pub fn priority<'a>(candidates: &[Candidate<'a>]) -> Vec<Candidate<'a>> {
     let Some(top) = candidates.iter().map(|c| c.flight.priority_tier).min() else {
         return Vec::new();
@@ -134,11 +87,6 @@ pub fn priority<'a>(candidates: &[Candidate<'a>]) -> Vec<Candidate<'a>> {
         .collect()
 }
 
-/// Step 6: weighted-random selection of `count` ads with a seeded
-/// RNG. Sampling is *with replacement* across calls only when
-/// the caller asks for `count > 1`; within a single call we sample
-/// without replacement (an ad won't be returned twice for the
-/// same placement). Returns up to `count` distinct ads.
 pub fn weighted_random<'a>(
     candidates: &[Candidate<'a>],
     count: u32,
@@ -148,9 +96,6 @@ pub fn weighted_random<'a>(
         return Vec::new();
     }
     let mut rng = StdRng::seed_from_u64(seed);
-    // Copy candidates into a working pool we can mutate. Using
-    // indices is enough — we modify a parallel weight vector and
-    // mark exhausted slots with weight 0.
     let mut weights: Vec<i64> = candidates
         .iter()
         .map(|c| c.ad.weight.max(0) as i64)
@@ -196,15 +141,12 @@ fn active_at(f: &Flight, now_ms: i64) -> bool {
 }
 
 fn targets_placement(f: &Flight, p: &Placement) -> bool {
-    // Empty arrays in the flight = "any" (REQUIREMENTS.md § 6.1).
     if !f.site_ids.is_empty() && !f.site_ids.contains(&p.site_id) {
         return false;
     }
     if !f.zone_ids.is_empty() && !p.zone_ids.iter().any(|z| f.zone_ids.contains(z)) {
         return false;
     }
-    // ad_types on the placement is required and non-empty per
-    // API.md § 1; we just need *one* match.
     if !f.ad_types.is_empty() && !p.ad_types.iter().any(|t| f.ad_types.contains(t)) {
         return false;
     }
@@ -283,7 +225,7 @@ mod tests {
             make_flight(2, 2, &[2], &[10], &[16]),
             make_flight(3, 2, &[1], &[20], &[16]),
             make_flight(4, 2, &[1], &[10], &[99]),
-            make_flight(5, 2, &[], &[], &[16]), // any-any
+            make_flight(5, 2, &[], &[], &[16]),
         ];
         let ads: Vec<Ad> = (1..=5).map(|i| make_ad(i * 10, i, 1)).collect();
         let p = Placement {
@@ -304,7 +246,6 @@ mod tests {
             make_flight(1, 2, &[], &[], &[16]),
             make_flight(2, 2, &[], &[], &[16]),
         ];
-        // flights[0].advertiser_id = 100, flights[1].advertiser_id = 200.
         let ads = vec![make_ad(10, 1, 1), make_ad(20, 2, 1)];
         let p = Placement {
             site_id: 1,
@@ -324,9 +265,9 @@ mod tests {
     #[test]
     fn priority_keeps_only_top_tier() {
         let flights = [
-            make_flight(1, 1, &[], &[], &[16]), // top
+            make_flight(1, 1, &[], &[], &[16]),
             make_flight(2, 2, &[], &[], &[16]),
-            make_flight(3, 1, &[], &[], &[16]), // top
+            make_flight(3, 1, &[], &[], &[16]),
         ];
         let ads = vec![make_ad(10, 1, 1), make_ad(20, 2, 1), make_ad(30, 3, 1)];
         let p = Placement {
@@ -398,17 +339,11 @@ mod tests {
 
     #[test]
     fn priority_dominates_weight() {
-        // High-weight low-priority ad must lose to any active
-        // higher-priority ad — invariant from REQUIREMENTS.md
-        // § 6.1 step 5.
         let flights = [
             make_flight(1, 1, &[], &[], &[16]),
             make_flight(2, 5, &[], &[], &[16]),
         ];
-        let ads = vec![
-            make_ad(10, 1, 1),         // tier 1, weight 1
-            make_ad(20, 2, 1_000_000), // tier 5, huge weight
-        ];
+        let ads = vec![make_ad(10, 1, 1), make_ad(20, 2, 1_000_000)];
         let p = Placement {
             site_id: 1,
             ad_types: vec![16],

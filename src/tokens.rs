@@ -1,19 +1,3 @@
-//! Org-level Tokens API — mint, list, revoke.
-//!
-//! Phase 3.6. Spec refs:
-//!   - `API.md` § 2.2 (Tokens)
-//!   - `AUTH.md` "Opaque Tokens", "Endpoint -> minimum role"
-//!   - `REQUIREMENTS.md` § 7.3 (audit_log writers)
-//!
-//! `POST` returns the plaintext secret exactly once; subsequent
-//! reads expose metadata only. Revoke is a soft delete via
-//! `revoked_at`; the auth path filters revoked rows at the DB
-//! layer so a revocation takes effect on the next request.
-//!
-//! Token mint and revoke each emit one `audit_log` row inside the
-//! same transaction as the data mutation, so a crash between the
-//! two can't leave the audit trail behind.
-
 use poem::web::Data;
 use poem_openapi::{param::Path, payload::Json, ApiResponse, Object, OpenApi};
 
@@ -27,8 +11,6 @@ use crate::state::AppState;
 
 pub struct TokensApi;
 
-/// Hardcoded for v0; future commits parameterize via config so
-/// `kvl_<env>_...` matches the deployment environment.
 const TOKEN_ENV: &str = "prod";
 
 #[derive(Object, serde::Serialize, serde::Deserialize)]
@@ -153,9 +135,6 @@ impl TokensApi {
             )));
         }
 
-        // Validate scope/role/project_id consistency at the handler
-        // layer so we get a clean 400 before touching the DB. Same
-        // shape as the api_tokens.scope CHECK constraint.
         if req.scope != "org" && req.scope != "project" {
             return CreateTokenResp::BadRequest(Json(err(
                 "invalid_scope",
@@ -189,8 +168,6 @@ impl TokensApi {
             None => return CreateTokenResp::Internal(Json(err("no_db", "no database configured"))),
         };
 
-        // Generate the opaque-token segments. id_short is what the
-        // wire format embeds; tok_<id_short> is the row id.
         let id_short = random_hex(6);
         let secret = random_hex(16);
         let row_id = format!("tok_{id_short}");
@@ -247,9 +224,6 @@ impl TokensApi {
             }
         };
 
-        // Audit row in the same transaction so mint and audit are
-        // atomic. payload_hash captures a sanitized digest of the
-        // request — no secret material lands in audit_log.
         if let Err(e) =
             audit::emit(&mut tx, &principal, "tokens.mint", "token", &id, Some(&req)).await
         {
@@ -320,8 +294,6 @@ impl TokensApi {
             }
         };
 
-        // Pagination lands in 3.14+; for v0 always return all rows
-        // up to a safety cap.
         let rows: Result<Vec<TokenSummary>, _> = sqlx::query_as::<_, TokenSummary>(
             "SELECT id, name, scope, role, project_id, \
                 to_char(created_at AT TIME ZONE 'UTC', \
@@ -416,26 +388,18 @@ impl TokensApi {
         };
 
         if updated == 0 {
-            // Either the row doesn't exist or it's already revoked.
-            // Both cases surface as 404 — caller can rely on
-            // "no live token by this id" semantics either way.
             return RevokeTokenResp::NotFound(Json(err(
                 "not_found",
                 "token not found or already revoked",
             )));
         }
 
-        // Symmetric with mint: revoke routes through `audit::emit`
-        // so `payload_hash` is a SHA-256 digest, not the raw token
-        // id. Closes sonnet #14 / opus O14.
         if let Err(e) = audit::emit(
             &mut tx,
             &principal,
             "tokens.revoke",
             "token",
             &path_token_id,
-            // No request body to hash; the audit row is already
-            // pinned by (org, actor, operation, resource_id).
             None::<&serde_json::Value>,
         )
         .await

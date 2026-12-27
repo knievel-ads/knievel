@@ -1,10 +1,3 @@
-//! Read-only validation for the tag release boundary.
-//!
-//! This command never edits the checkout. The release workflow performs an
-//! equivalent repository-data check before it executes any repository code;
-//! this implementation gives maintainers a locally runnable, unit-tested
-//! version of the same contract.
-
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -139,10 +132,6 @@ fn ensure_newer_than_existing<'a>(
     Ok(())
 }
 
-/// Validate all repository files that must agree with a canonical release tag.
-///
-/// Kept separate from the git checks so release preparation can verify its
-/// generated files before a tag exists and fixture tests can exercise failures.
 pub(crate) fn validate_release_files(root: &Path, tag: &str) -> Result<(), XtaskError> {
     let version = ReleaseVersion::parse_tag(tag)?;
     let version_text = version.to_string();

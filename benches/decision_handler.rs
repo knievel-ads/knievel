@@ -1,27 +1,3 @@
-//! End-to-end criterion bench for the decision pure path
-//! (Phase 5.9). Drives `decisions::decide_pure` directly — no
-//! HTTP, no Postgres, no `AppState` — so the measurement covers
-//! filter + priority + weighted_random + HMAC sign + response
-//! shape construction + event row composition. Mirrors what the
-//! REQUIREMENTS.md § 9.1 SLO targets actually capture.
-//!
-//! Sweeps three axes from `bench/results/SCHEMA.md`:
-//!
-//!   * placement count (1, 4, 10) — REQUIREMENTS.md § 9.1 quotes
-//!     p50 @ 1 placement and p99 @ 4 placements.
-//!   * post-filter selectivity (1%, 10%, 50%, 100%) — measures
-//!     how much of the linear-in-N cost is filter overhead vs.
-//!     priority + weighted_random + HMAC sign.
-//!   * snapshot size (100, 1k, 10k flights) — keeps the matrix
-//!     bounded; the inner-loop bench (`selection_pick`) sweeps
-//!     up to 100k for the breakpoint.
-//!
-//! Plus two side fixtures that exercise paths the matrix would
-//! otherwise miss:
-//!
-//!   * `force_override` — `force.adId` substitution path.
-//!   * `blocked` — heavy block-set, no other targeting.
-
 #![expect(
     clippy::expect_used,
     reason = "a benchmark that cannot build its fixture has nothing to measure"
@@ -79,11 +55,7 @@ fn bench_matrix(c: &mut Criterion) {
 
 fn bench_force_override(c: &mut Criterion) {
     let principal = bench_principal();
-    // 1k flights @ 100% selectivity is the realistic-ish steady
-    // state; force.* substitution short-circuits past selection.
     let snap = synthesize_snapshot(SnapshotShape::new(1_000, 1, 1.0));
-    // Pick an ad that's guaranteed to exist (id 100 = flight 1's
-    // first ad per `synthesize_snapshot` numbering).
     let req = synthesize_force_request(100);
     c.bench_function("decide_pure/force_override", |b| {
         b.iter(|| {
@@ -105,9 +77,6 @@ fn bench_force_override(c: &mut Criterion) {
 fn bench_blocked(c: &mut Criterion) {
     let principal = bench_principal();
     let snap = synthesize_snapshot(SnapshotShape::new(1_000, 1, 1.0));
-    // 1k advertisers blocked — every flight in the snapshot has
-    // a unique advertiser_id, so this kills the filter's "did
-    // this advertiser appear in block" check.
     let req = synthesize_blocked_request(1, 1_000);
     c.bench_function("decide_pure/blocked", |b| {
         b.iter(|| {
@@ -126,9 +95,6 @@ fn bench_blocked(c: &mut Criterion) {
     });
 }
 
-// `ProjectSnapshot` doesn't `Clone`, so the matrix loop calls
-// this manual deep-copy. Cheaper than re-synthesizing per
-// fixture entry; identical content.
 trait CloneBox {
     fn clone_box(&self) -> Self;
 }

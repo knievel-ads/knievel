@@ -1,39 +1,17 @@
-//! API tests: `POST /v1/orgs/{orgId}/projects` and
-//! `GET /v1/orgs/{orgId}/projects/{projectId}`.
-//!
-//! Phase 3.3. Spec refs:
-//!   - `API.md` § 2.1 (Projects)
-//!   - `AUTH.md` "Authorization" (org match, role check)
-//!   - `TESTING.md` § 6.4 (`create_returns_201`), § 6.5
-//!     (cross-tenant negative)
-//!
-//! Skipped when `DATABASE_URL` is not set; runs against the CI
-//! Postgres service container.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
 
-/// A fully-bootstrapped fixture: ephemeral DB with two orgs, each
-/// with one minted token whose plaintext is returned alongside the
-/// pool. Tests assemble a `TestClient` over knievel's production
-/// routes pointed at this DB.
 struct Fixture {
     db: testlib::db::EphemeralDb,
-    /// Plaintext bearer for `org_a`'s `OrgAdmin` token.
     org_a_admin: String,
-    /// Plaintext bearer for `org_b`'s `OrgAdmin` token.
     org_b_admin: String,
-    /// Plaintext bearer for `org_a`'s `Reader` token.
     org_a_reader: String,
 }
 
 async fn setup() -> Result<Fixture> {
     let db = testlib::db::ephemeral().await?;
 
-    // Seed two orgs, plus tokens. RLS gates writes on
-    // `WITH CHECK (org_id = knievel.org_id)` — we open one
-    // tenant-bound transaction per org to land its rows.
     seed_org(&db.pool, "org_a", "Org A").await?;
     seed_org(&db.pool, "org_b", "Org B").await?;
     let org_a_admin = mint_token(&db.pool, "tok_aadmin", "org_a", "org-admin").await?;
@@ -59,13 +37,9 @@ async fn seed_org(pool: &sqlx::PgPool, id: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Mint an org-scoped opaque token with the given role. Returns
-/// the plaintext token. The wire format is
-/// `kvl_test_org_<id_short>_<secret>` and the `id_short` is
-/// `tok_id` minus its `tok_` prefix.
 async fn mint_token(pool: &sqlx::PgPool, tok_id: &str, org_id: &str, role: &str) -> Result<String> {
     let id_short = tok_id.strip_prefix("tok_").expect("tok_ prefix");
-    let secret = format!("s{}", id_short); // any non-empty string
+    let secret = format!("s{}", id_short);
     let hash = knievel::auth::opaque::hash(&secret)?;
 
     let mut tx = testlib::tenant::begin_bound(pool, org_id, None).await?;
@@ -134,7 +108,6 @@ async fn create_project_cross_org_forbidden() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // org_b admin tries to create a project under org_a.
     let resp = cli
         .post("/v1/orgs/org_a/projects")
         .header("Authorization", format!("Bearer {}", f.org_b_admin))
@@ -159,7 +132,6 @@ async fn create_project_role_insufficient() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // org_a reader tries to create a project — role too low.
     let resp = cli
         .post("/v1/orgs/org_a/projects")
         .header("Authorization", format!("Bearer {}", f.org_a_reader))
@@ -231,7 +203,6 @@ async fn create_project_idempotency_key_replay() -> Result<()> {
     let cli = TestClient::new(build_app(f.db.pool.clone()));
     let body = serde_json::json!({"name": "Idem", "external_id": "idem-1"});
 
-    // First call: 201 Created.
     let resp = cli
         .post("/v1/orgs/org_a/projects")
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -243,8 +214,6 @@ async fn create_project_idempotency_key_replay() -> Result<()> {
     let first: serde_json::Value = resp.json().await.value().deserialize();
     let first_id = first["id"].as_str().unwrap().to_string();
 
-    // Replay: same key, same body → 201 + Idempotent-Replay: true,
-    // same id, no second row.
     let resp = cli
         .post("/v1/orgs/org_a/projects")
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -277,7 +246,6 @@ async fn create_project_idempotency_key_body_mismatch_409() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // First call.
     let resp = cli
         .post("/v1/orgs/org_a/projects")
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -287,7 +255,6 @@ async fn create_project_idempotency_key_body_mismatch_409() -> Result<()> {
         .await;
     resp.assert_status(poem::http::StatusCode::CREATED);
 
-    // Second call: same key, different body → 409 idempotency_conflict.
     let resp = cli
         .post("/v1/orgs/org_a/projects")
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -315,7 +282,6 @@ async fn create_project_idempotency_whitespace_stable() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // First call with compact JSON.
     let resp = cli
         .post("/v1/orgs/org_a/projects")
         .header("Authorization", format!("Bearer {}", f.org_a_admin))
@@ -325,8 +291,6 @@ async fn create_project_idempotency_whitespace_stable() -> Result<()> {
         .await;
     resp.assert_status(poem::http::StatusCode::CREATED);
 
-    // Second call with the same logical body but extra whitespace
-    // is treated as a replay (`body_hash` canonicalizes).
     let resp = cli
         .post("/v1/orgs/org_a/projects")
         .header("Authorization", format!("Bearer {}", f.org_a_admin))

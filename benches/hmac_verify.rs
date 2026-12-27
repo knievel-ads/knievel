@@ -1,15 +1,3 @@
-//! Criterion micro-benchmark for the HMAC-signed event URL
-//! verifier (`TESTING.md` § 8). Measures the per-request cost of
-//! verifying an `/e/i/{signed}` URL against the current secret
-//! and (optionally) the rotation-window predecessor.
-//!
-//! Run:
-//!
-//!     cargo bench --bench hmac_verify
-//!
-//! The verifier is on every event-endpoint request, so its cost
-//! is multiplied across the highest-volume path in the system.
-
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 
 use knievel::hmac::{sign, verify, SignaturePayload};
@@ -40,7 +28,6 @@ fn bench_verify(c: &mut Criterion) {
     });
 
     c.bench_function("hmac::verify cold (current + previous fallback)", |b| {
-        // Sign with the previous secret to force the fallback path.
         let signed_prev = sign(&payload(), &secret_prev);
         b.iter(|| {
             black_box(

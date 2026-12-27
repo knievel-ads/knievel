@@ -1,23 +1,3 @@
-//! `cargo xtask build-image` — local-dev wrapper that
-//! orchestrates the same three things release.yml's
-//! `publish-image` matrix does as bare steps:
-//!
-//!   1. `pnpm build` → `web/admin/dist/`     (admin UI bundle)
-//!   2. `cargo build --release --locked
-//!         --bin knievel --bin knievel-cli`  (native release binaries)
-//!   3. Stage binaries + admin bundle into a tiny `docker-context/`
-//!      and run `docker build` against the runtime-only Dockerfile.
-//!
-//! The Dockerfile itself does NOT compile Rust — see its header.
-//! Building Rust as a bare step (here, and in CI) keeps the build
-//! debuggable, lets the standard `target/` cache work, and avoids
-//! the QEMU-emulation tax on cross-platform release builds.
-//!
-//! `--skip-ui` substitutes an empty dist/ so headless-API builds
-//! don't need a Node toolchain.
-//!
-//! See `UI.md` "Deployment / Local dev wrapper".
-
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
@@ -35,10 +15,7 @@ pub struct Args {
 
 pub fn run(args: Args) -> Result<(), XtaskError> {
     if args.skip_ui {
-        // Substitute an empty dist/ so the staging step's copy
-        // succeeds without a Node toolchain. The runtime env var
-        // KNIEVEL_ADMIN_UI__STATIC_DIR can be unset at runtime
-        // to skip the mount entirely.
+        // An empty bundle lets the image build without a Node toolchain.
         fs::create_dir_all(DIST_DIR)
             .map_err(|e| XtaskError::step(format!("creating empty {DIST_DIR}"), e))?;
         fs::write(
@@ -91,11 +68,6 @@ pub fn run(args: Args) -> Result<(), XtaskError> {
     Ok(())
 }
 
-/// Stage the tiny Docker build context the runtime Dockerfile
-/// expects: `./knievel`, `./knievel-cli`, `./web/admin/dist/`,
-/// `./Dockerfile`. We use a clean directory rather than the repo
-/// root so the build context doesn't include `target/` or
-/// `.git/` or anything else heavy.
 fn stage_context() -> Result<(), XtaskError> {
     let stage = Path::new(STAGE_DIR);
     if stage.exists() {
@@ -112,10 +84,6 @@ fn stage_context() -> Result<(), XtaskError> {
     fs::copy("Dockerfile", stage.join("Dockerfile"))
         .map_err(|e| XtaskError::step("staging Dockerfile", e))?;
 
-    // `cp -r web/admin/dist docker-context/web/admin/` copies the
-    // tree into the pre-created parent so it lands at
-    // docker-context/web/admin/dist, matching what the Dockerfile
-    // expects.
     let dest_parent = stage.join("web/admin").to_string_lossy().into_owned();
     let status = Command::new("cp")
         .args(["-r", "web/admin/dist", &dest_parent])

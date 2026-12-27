@@ -1,23 +1,3 @@
-//! API tests: templated creative variant + CreativeTemplate
-//! `template` / `templateEngine` extensions.
-//!
-//! Phase 4.8. Covers the write-side surface:
-//!   - CreativeTemplate accepts `template` + `template_engine`,
-//!     parses Liquid on write, rejects malformed source with
-//!     `422 / template_parse_error`.
-//!   - `template_engine_required` and
-//!     `template_engine_unsupported` fire on shape errors.
-//!   - `templated` creative kind requires `template_id` + `values`
-//!     and rejects with `422 / template_missing_body` when the
-//!     referenced template has no `template` source.
-//!   - End-to-end: write a template with a Liquid body, write a
-//!     `templated` creative referencing it, GET round-trips.
-//!
-//! Decision-time rendering lands as a follow-up (snapshot loader
-//! must carry the parsed template); see PHASES.md 4.8 Note.
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use serde_json::json;
@@ -61,8 +41,6 @@ fn skip_if_no_db() -> bool {
     false
 }
 
-/// CreativeTemplate accepts a Liquid template + engine pair and
-/// echoes them back on GET.
 #[tokio::test]
 async fn creative_template_with_liquid_round_trips() -> Result<()> {
     if skip_if_no_db() {
@@ -110,7 +88,6 @@ async fn creative_template_with_liquid_round_trips() -> Result<()> {
     Ok(())
 }
 
-/// Liquid that doesn't parse → 422 / template_parse_error.
 #[tokio::test]
 async fn malformed_liquid_returns_template_parse_error() -> Result<()> {
     if skip_if_no_db() {
@@ -122,7 +99,7 @@ async fn malformed_liquid_returns_template_parse_error() -> Result<()> {
     let body = json!({
         "name": "bad",
         "schema": {"type": "object"},
-        "template": "{% if x %}",  // unterminated
+        "template": "{% if x %}",
         "template_engine": "liquid"
     });
     let resp = cli
@@ -139,7 +116,6 @@ async fn malformed_liquid_returns_template_parse_error() -> Result<()> {
     Ok(())
 }
 
-/// `template` without `template_engine` → 422.
 #[tokio::test]
 async fn template_without_engine_rejected() -> Result<()> {
     if skip_if_no_db() {
@@ -167,7 +143,6 @@ async fn template_without_engine_rejected() -> Result<()> {
     Ok(())
 }
 
-/// Unknown engine → 422.
 #[tokio::test]
 async fn unsupported_engine_rejected() -> Result<()> {
     if skip_if_no_db() {
@@ -196,8 +171,6 @@ async fn unsupported_engine_rejected() -> Result<()> {
     Ok(())
 }
 
-/// `templated` creative referencing a validation-only template
-/// (no `template` source) → 422 / template_missing_body.
 #[tokio::test]
 async fn templated_creative_requires_template_body() -> Result<()> {
     if skip_if_no_db() {
@@ -206,7 +179,6 @@ async fn templated_creative_requires_template_body() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Create a validation-only CreativeTemplate (no `template`).
     let resp = cli
         .post(format!("/v1/projects/{}/creative-templates", f.project_id))
         .header("Authorization", format!("Bearer {}", f.admin))
@@ -220,7 +192,6 @@ async fn templated_creative_requires_template_body() -> Result<()> {
     let tpl: serde_json::Value = resp.json().await.value().deserialize();
     let template_id = tpl["id"].as_i64().unwrap();
 
-    // Try to write a templated creative against it.
     let resp = cli
         .post(format!("/v1/projects/{}/creatives", f.project_id))
         .header("Authorization", format!("Bearer {}", f.admin))
@@ -240,8 +211,6 @@ async fn templated_creative_requires_template_body() -> Result<()> {
     Ok(())
 }
 
-/// End-to-end: a CreativeTemplate with Liquid + a `templated`
-/// creative referencing it round-trips.
 #[tokio::test]
 async fn templated_creative_round_trip() -> Result<()> {
     if skip_if_no_db() {

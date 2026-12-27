@@ -1,21 +1,3 @@
-//! `GET /v1/whoami` — minimal "who am I" handshake.
-//!
-//! The smallest possible authenticated endpoint: validates the
-//! bearer (opaque or JWT, identical code path), echoes the
-//! Principal back. Phase 7.4 adds it so the admin SPA can
-//! confirm `Authorization: Bearer <…>` is valid before
-//! rendering the workspace, and so the role-claim-driven UI
-//! gating (Phase 7.9) has a server-vouched source of truth
-//! for `principal.role` rather than parsing the JWT
-//! client-side.
-//!
-//! Returns nothing sensitive — scope, role, org_id (and
-//! project_id when scope=project), token_type, actor_id. The
-//! actor_id is `tok_<short>` for opaque tokens and
-//! `(iss, sub, azp)` (joined) for JWTs; it's already in
-//! `audit_log.actor`, so exposing it here doesn't leak
-//! anything that isn't also in operator-side logs.
-
 use poem_openapi::{payload::Json, ApiResponse, Object, OpenApi};
 
 use crate::api_tags::ApiTags;

@@ -531,30 +531,6 @@ jobs:
           toolchain: 1.94.1
       - run: cargo +1.94.1 check --workspace --all-targets --locked
 
-  macos-smoke:
-    name: macOS Apple Silicon CLI smoke
-    runs-on: macos-15
-    timeout-minutes: 35
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '11.0'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-setup
-        with:
-          shared-key: knievel-macos-smoke
-      - name: Build and inspect CLI
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = arm64
-          cargo build --release --locked --bin knievel-cli
-          version=$(awk -F '"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
-          test "$(target/release/knievel-cli --version)" = "knievel-cli $version"
-          minos=$(otool -l target/release/knievel-cli | awk '/minos/{print $2; exit}')
-          test "$minos" = '11.0'
-
   result:
     name: CI result
     if: ${{ always() }}
@@ -576,7 +552,6 @@ jobs:
       - gem-build
       - acceptance
       - msrv
-      - macos-smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

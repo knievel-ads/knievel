@@ -618,8 +618,8 @@ test binary once into a nextest archive. The unit/property, Postgres
 integration, API contract and four acceptance lanes download that archive and
 run it, so none of them compiles Rust. Every other lane starts at once: the
 dependency policy, xtask linters, documentation links, OpenAPI drift, UI
-drift/type/lint/test/build, Helm/kubeconform, gem build plus compose smoke, Rust
-1.94.1, and a non-publishing Apple Silicon CLI smoke.
+drift/type/lint/test/build, Helm/kubeconform, gem build plus compose smoke, and
+Rust 1.94.1.
 
 `cargo deny check` in the dependency-policy lane reads `deny.toml`: RustSec
 advisories, yanked crates, licenses and registries. `security.yml` repeats the
@@ -664,7 +664,10 @@ by a reviewed Postgres 16 multi-architecture digest.
 
 ### 12.8 Nightly (advisory)
 
-Nightly currently runs Playwright UI e2e and UI bundle-size budgets. It does not
+Nightly currently runs Playwright UI e2e, UI bundle-size budgets, and a
+non-publishing Apple Silicon CLI build. The last is here and not in `ci.yml`
+because GitHub can run out of macOS runners, and a pull request should not wait
+on that; dispatch the workflow by hand before a release. Nightly does not
 run chaos, fuzzing, Criterion, or a Postgres version matrix. Nightly failures are
 visible workflow failures; there is no automated issue-opening lane.
 

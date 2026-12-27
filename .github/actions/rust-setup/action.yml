@@ -1,31 +1,57 @@
 name: 'rust-setup'
 description: >-
-  Install the Rust toolchain pinned in rust-toolchain.toml and
-  restore the shared cargo cache. The CALLER must run
-  `actions/checkout@v4` before invoking this composite — local
-  composite actions (`./.github/actions/...`) can't be located
-  until the repo is on disk.
+  Activate the repository toolchain from rust-toolchain.toml, add optional
+  targets, and restore one Swatinem/rust-cache layer. The caller must check
+  out the repository before invoking this local action.
 
 inputs:
   shared-key:
-    description: 'rust-cache shared-key (defaults to knievel-ci so all jobs share)'
+    description: 'rust-cache shared key'
     required: false
     default: 'knievel-ci'
-  components:
-    description: 'Comma-separated extra rustup components'
+  working-directory:
+    description: 'Directory containing rust-toolchain.toml (supports nested checkouts)'
     required: false
-    default: 'rustfmt,clippy'
+    default: '.'
+  workspaces:
+    description: 'Newline-separated rust-cache workspace -> target mappings'
+    required: false
+    default: '. -> target'
+  targets:
+    description: 'Comma-separated rustup target triples to install'
+    required: false
+    default: ''
+  save-cache:
+    description: "Save the cache on main. Pass 'false' where another job owns the shared key"
+    required: false
+    default: 'true'
 
 runs:
   using: 'composite'
   steps:
-    - uses: dtolnay/rust-toolchain@stable
-      with:
-        toolchain: '1.94'
-        components: ${{ inputs.components }}
+    - name: Activate repository Rust toolchain
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        REQUESTED_TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+        # With no CLI toolchain argument, rustup discovers channel,
+        # components, and profile from rust-toolchain.toml. Keeping the version
+        # out of this action leaves that file authoritative.
+        rustup toolchain install --no-self-update
+        rustup show active-toolchain
+        if [[ -n "$REQUESTED_TARGETS" ]]; then
+          IFS=',' read -r -a targets <<< "$REQUESTED_TARGETS"
+          rustup target add "${targets[@]}"
+        fi
+        rustc --version --verbose
 
-    - uses: Swatinem/rust-cache@v2
+    - name: Restore Cargo cache
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
         shared-key: ${{ inputs.shared-key }}
+        workspaces: ${{ inputs.workspaces }}
         cache-on-failure: 'true'
-
+        # A pull request's caches are readable only by that pull request, so main saves and the rest restore.
+        save-if: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}

@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use knievel::cli::seed_demo::SeedError;
 use knievel::cli::{admin, seed_demo};
+use knievel::error::error_chain;
 
 #[derive(Parser)]
 #[command(
@@ -115,21 +117,21 @@ async fn main() -> ExitCode {
         Command::SeedDemo(args) => match run_seed_demo(args).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("seed-demo failed: {e:#}");
+                eprintln!("seed-demo failed: {}", error_chain(&e));
                 ExitCode::FAILURE
             }
         },
         Command::Admin(AdminCommand::CreateOrg(args)) => match run_create_org(args).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("admin create-org failed: {e:#}");
+                eprintln!("admin create-org failed: {}", error_chain(&e));
                 ExitCode::FAILURE
             }
         },
     }
 }
 
-async fn run_seed_demo(flags: SeedDemoFlags) -> anyhow::Result<()> {
+async fn run_seed_demo(flags: SeedDemoFlags) -> Result<(), SeedError> {
     let out = seed_demo::run(seed_demo::SeedDemoArgs {
         database_url: flags.database_url,
         org_external_id: flags.org_external_id,
@@ -168,7 +170,7 @@ async fn run_seed_demo(flags: SeedDemoFlags) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_create_org(flags: CreateOrgFlags) -> anyhow::Result<()> {
+async fn run_create_org(flags: CreateOrgFlags) -> Result<(), SeedError> {
     let display_name = flags
         .name
         .clone()

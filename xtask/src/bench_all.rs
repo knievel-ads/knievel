@@ -26,7 +26,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use anyhow::{anyhow, bail, Context, Result};
+use crate::error::XtaskError;
 use serde_json::{json, Value};
 
 use crate::bench_env;
@@ -38,7 +38,7 @@ pub struct Args {
     pub skip_dhat: bool,
 }
 
-pub fn run(args: Args) -> Result<()> {
+pub fn run(args: Args) -> Result<(), XtaskError> {
     let version = read_workspace_minor()?;
     println!("xtask bench-all: capturing baseline for v{}", version);
 
@@ -95,9 +95,10 @@ pub fn run(args: Args) -> Result<()> {
 
     let json_path = json_results_path(&version);
     let md_path = md_results_path(&version);
-    let pretty = serde_json::to_string_pretty(&captured)?;
+    let pretty = serde_json::to_string_pretty(&captured)
+        .map_err(|e| XtaskError::step("serialize the results", e))?;
     fs::write(&json_path, format!("{pretty}\n"))
-        .with_context(|| format!("write {}", json_path.display()))?;
+        .map_err(|e| XtaskError::step(format!("write {}", json_path.display()), e))?;
     println!("\nwrote: {}", json_path.display());
 
     refresh_md_entry(&md_path, &captured)?;
@@ -131,15 +132,19 @@ pub fn run(args: Args) -> Result<()> {
 /// `<major>.<minor>` slice. Bench results are tracked at minor
 /// granularity (`v0.1`, `v0.2`, ...); patch versions roll up
 /// into the same file.
-fn read_workspace_minor() -> Result<String> {
-    let raw = fs::read_to_string("Cargo.toml").context("read Cargo.toml")?;
-    let parsed: toml::Value = toml::from_str(&raw).context("parse Cargo.toml")?;
+fn read_workspace_minor() -> Result<String, XtaskError> {
+    let raw =
+        fs::read_to_string("Cargo.toml").map_err(|e| XtaskError::step("read Cargo.toml", e))?;
+    let parsed: toml::Value =
+        toml::from_str(&raw).map_err(|e| XtaskError::step("parse Cargo.toml", e))?;
     let v = parsed
         .get("workspace")
         .and_then(|w| w.get("package"))
         .and_then(|p| p.get("version"))
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Cargo.toml: workspace.package.version not found"))?;
+        .ok_or_else(|| {
+            XtaskError::Check("Cargo.toml: workspace.package.version not found".to_string())
+        })?;
     let mut parts = v.splitn(3, '.');
     let major = parts.next().unwrap_or("0");
     let minor = parts.next().unwrap_or("0");
@@ -156,7 +161,7 @@ fn md_results_path(minor: &str) -> PathBuf {
 
 // ---------- criterion ----------
 
-fn run_criterion(bench: &str) -> Result<()> {
+fn run_criterion(bench: &str) -> Result<(), XtaskError> {
     // `--noplot` skips HTML/PDF generation, which `--quick`'s
     // single-sample runs trip on (criterion's plotters_backend
     // panics when fed a 1-element slice). The estimates.json
@@ -164,9 +169,11 @@ fn run_criterion(bench: &str) -> Result<()> {
     let status = Command::new("cargo")
         .args(["bench", "--bench", bench, "--", "--quick", "--noplot"])
         .status()
-        .with_context(|| format!("spawn cargo bench {bench}"))?;
+        .map_err(|e| XtaskError::step(format!("spawn cargo bench {bench}"), e))?;
     if !status.success() {
-        bail!("cargo bench --bench {bench} exited non-zero");
+        return Err(XtaskError::Check(format!(
+            "cargo bench --bench {bench} exited non-zero"
+        )));
     }
     Ok(())
 }
@@ -175,7 +182,7 @@ fn run_criterion(bench: &str) -> Result<()> {
 /// for every bench under a top-level group. Falls back to
 /// looking for the bench by name at the top level if no group
 /// directory exists.
-fn collect_criterion_stats(bench: &str) -> Result<Value> {
+fn collect_criterion_stats(bench: &str) -> Result<Value, XtaskError> {
     let root = PathBuf::from("target/criterion");
     let mut out = BTreeMap::<String, Value>::new();
     if !root.exists() {
@@ -190,10 +197,11 @@ fn walk_criterion_dir(
     prefix: &str,
     _bench: &str,
     out: &mut BTreeMap<String, Value>,
-) -> Result<()> {
-    let entries = fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?;
+) -> Result<(), XtaskError> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| XtaskError::step(format!("read {}", dir.display()), e))?;
     for e in entries {
-        let e = e?;
+        let e = e.map_err(|e| XtaskError::step(format!("read {}", dir.display()), e))?;
         let path = e.path();
         if !path.is_dir() {
             continue;
@@ -204,10 +212,10 @@ fn walk_criterion_dir(
         }
         let est = path.join("new/estimates.json");
         if est.exists() {
-            let raw =
-                fs::read_to_string(&est).with_context(|| format!("read {}", est.display()))?;
-            let parsed: Value =
-                serde_json::from_str(&raw).with_context(|| format!("parse {}", est.display()))?;
+            let raw = fs::read_to_string(&est)
+                .map_err(|e| XtaskError::step(format!("read {}", est.display()), e))?;
+            let parsed: Value = serde_json::from_str(&raw)
+                .map_err(|e| XtaskError::step(format!("parse {}", est.display()), e))?;
             let mean_ns = parsed
                 .pointer("/mean/point_estimate")
                 .and_then(|v| v.as_f64())
@@ -248,7 +256,7 @@ fn walk_criterion_dir(
 
 // ---------- iai-callgrind ----------
 
-fn run_iai(bench: &str) -> Result<()> {
+fn run_iai(bench: &str) -> Result<(), XtaskError> {
     // `--save-summary` writes per-bench summary.json files under
     // target/iai/.../<name>/summary.json. Without it, only raw
     // callgrind.out + a text log are produced and the orchestrator
@@ -256,9 +264,11 @@ fn run_iai(bench: &str) -> Result<()> {
     let status = Command::new("cargo")
         .args(["bench", "--bench", bench, "--", "--save-summary"])
         .status()
-        .with_context(|| format!("spawn cargo bench {bench}"))?;
+        .map_err(|e| XtaskError::step(format!("spawn cargo bench {bench}"), e))?;
     if !status.success() {
-        bail!("cargo bench --bench {bench} exited non-zero");
+        return Err(XtaskError::Check(format!(
+            "cargo bench --bench {bench} exited non-zero"
+        )));
     }
     Ok(())
 }
@@ -267,7 +277,7 @@ fn run_iai(bench: &str) -> Result<()> {
 /// per-bench summary files. The summary lives at
 /// `target/iai/<crate>/<bench>/<group>/<name>/<id>/summary.json`
 /// for v0.16.x. Walk the tree and pull the headline counters.
-fn collect_iai_stats() -> Result<Value> {
+fn collect_iai_stats() -> Result<Value, XtaskError> {
     let root = PathBuf::from("target/iai");
     let mut out = BTreeMap::<String, Value>::new();
     if !root.exists() {
@@ -277,17 +287,22 @@ fn collect_iai_stats() -> Result<Value> {
     Ok(json!(out))
 }
 
-fn walk_iai_dir(dir: &std::path::Path, out: &mut BTreeMap<String, Value>) -> Result<()> {
-    for e in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
-        let e = e?;
+fn walk_iai_dir(
+    dir: &std::path::Path,
+    out: &mut BTreeMap<String, Value>,
+) -> Result<(), XtaskError> {
+    for e in
+        fs::read_dir(dir).map_err(|e| XtaskError::step(format!("read {}", dir.display()), e))?
+    {
+        let e = e.map_err(|e| XtaskError::step(format!("read {}", dir.display()), e))?;
         let path = e.path();
         if path.is_dir() {
             walk_iai_dir(&path, out)?;
         } else if path.file_name().and_then(|n| n.to_str()) == Some("summary.json") {
-            let raw =
-                fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-            let parsed: Value =
-                serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| XtaskError::step(format!("read {}", path.display()), e))?;
+            let parsed: Value = serde_json::from_str(&raw)
+                .map_err(|e| XtaskError::step(format!("parse {}", path.display()), e))?;
             // Re-key by the summary's `function_name` if present,
             // fall back to the parent dir name.
             let key = parsed
@@ -348,7 +363,7 @@ fn walk_iai_dir(dir: &std::path::Path, out: &mut BTreeMap<String, Value>) -> Res
 
 // ---------- dhat ----------
 
-fn run_dhat() -> Result<Value> {
+fn run_dhat() -> Result<Value, XtaskError> {
     let output = Command::new("cargo")
         .args([
             "bench",
@@ -358,43 +373,45 @@ fn run_dhat() -> Result<Value> {
             "dhat-heap",
         ])
         .output()
-        .context("spawn cargo bench dhat_decision")?;
+        .map_err(|e| XtaskError::step("spawn cargo bench dhat_decision", e))?;
     if !output.status.success() {
-        bail!(
+        return Err(XtaskError::Check(format!(
             "dhat bench failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
-        );
+        )));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let json = extract_dhat_json(&stdout)?;
     let json_path = PathBuf::from("target/dhat_decision.json");
-    fs::write(&json_path, &json).context("write dhat_decision.json")?;
-    Ok(serde_json::from_str(&json)?)
+    fs::write(&json_path, &json).map_err(|e| XtaskError::step("write dhat_decision.json", e))?;
+    serde_json::from_str(&json).map_err(|e| XtaskError::step("parse dhat_decision.json", e))
 }
 
-fn extract_dhat_json(out: &str) -> Result<String> {
-    let begin = out
-        .find("DHAT_JSON_BEGIN")
-        .ok_or_else(|| anyhow!("dhat output missing DHAT_JSON_BEGIN sentinel"))?;
-    let end = out
-        .find("DHAT_JSON_END")
-        .ok_or_else(|| anyhow!("dhat output missing DHAT_JSON_END sentinel"))?;
+fn extract_dhat_json(out: &str) -> Result<String, XtaskError> {
+    let begin = out.find("DHAT_JSON_BEGIN").ok_or_else(|| {
+        XtaskError::Check("dhat output missing DHAT_JSON_BEGIN sentinel".to_string())
+    })?;
+    let end = out.find("DHAT_JSON_END").ok_or_else(|| {
+        XtaskError::Check("dhat output missing DHAT_JSON_END sentinel".to_string())
+    })?;
     let body = &out[begin + "DHAT_JSON_BEGIN".len()..end];
     Ok(body.trim().to_string())
 }
 
-fn collect_dhat_stats() -> Result<Value> {
+fn collect_dhat_stats() -> Result<Value, XtaskError> {
     let p = PathBuf::from("target/dhat_decision.json");
-    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
-    Ok(serde_json::from_str(&raw)?)
+    let raw =
+        fs::read_to_string(&p).map_err(|e| XtaskError::step(format!("read {}", p.display()), e))?;
+    serde_json::from_str(&raw).map_err(|e| XtaskError::step(format!("parse {}", p.display()), e))
 }
 
 // ---------- regression diff ----------
 
-fn load_results(minor: &str) -> Result<Value> {
+fn load_results(minor: &str) -> Result<Value, XtaskError> {
     let p = json_results_path(minor);
-    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
-    Ok(serde_json::from_str(&raw)?)
+    let raw =
+        fs::read_to_string(&p).map_err(|e| XtaskError::step(format!("read {}", p.display()), e))?;
+    serde_json::from_str(&raw).map_err(|e| XtaskError::step(format!("parse {}", p.display()), e))
 }
 
 fn print_regression_diff(prev: &Value, cur: &Value) {
@@ -488,7 +505,7 @@ fn diff_section(
 
 // ---------- markdown entry ----------
 
-fn refresh_md_entry(path: &PathBuf, captured: &Value) -> Result<()> {
+fn refresh_md_entry(path: &PathBuf, captured: &Value) -> Result<(), XtaskError> {
     // We don't overwrite the existing v<X>.md verbatim; v0.1.md
     // was hand-written and carries the methodology section.
     // Instead, we replace the §§ 2.3 (iai), 2.4 (dhat) sections
@@ -564,7 +581,8 @@ fn refresh_md_entry(path: &PathBuf, captured: &Value) -> Result<()> {
     );
 
     if !path.exists() {
-        fs::write(path, template).with_context(|| format!("write {}", path.display()))?;
+        fs::write(path, template)
+            .map_err(|e| XtaskError::step(format!("write {}", path.display()), e))?;
         return Ok(());
     }
 
@@ -573,7 +591,8 @@ fn refresh_md_entry(path: &PathBuf, captured: &Value) -> Result<()> {
     // The hand-written sections stay untouched; the auto block
     // is overwritten on each run. This keeps v0.1.md's prose
     // intact while letting the JSON companion stay canonical.
-    let body = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let body = fs::read_to_string(path)
+        .map_err(|e| XtaskError::step(format!("read {}", path.display()), e))?;
     let begin = "<!-- BENCH_AUTO_BEGIN -->";
     let end = "<!-- BENCH_AUTO_END -->";
     let auto_block = format!(
@@ -631,7 +650,8 @@ fn refresh_md_entry(path: &PathBuf, captured: &Value) -> Result<()> {
     } else {
         format!("{}{}", body.trim_end(), auto_block)
     };
-    fs::write(path, new_body).with_context(|| format!("write {}", path.display()))?;
+    fs::write(path, new_body)
+        .map_err(|e| XtaskError::step(format!("write {}", path.display()), e))?;
     Ok(())
 }
 

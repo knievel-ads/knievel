@@ -17,7 +17,9 @@ use poem::EndpointExt;
 
 fn fixture_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("knievel-admin-ui-{label}"));
-    let _ = fs::remove_dir_all(&dir);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).expect("clear the old fixture");
+    }
     fs::create_dir_all(dir.join("assets")).expect("mkdir fixture");
     fs::write(
         dir.join("index.html"),

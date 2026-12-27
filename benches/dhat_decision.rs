@@ -18,11 +18,12 @@
 //!
 //!     cargo bench --bench dhat_decision --features dhat-heap
 
-#![allow(dead_code, unused_imports)]
-
+#[cfg(feature = "dhat-heap")]
 use knievel::decisions::decide_pure;
 
+#[cfg(feature = "dhat-heap")]
 mod common;
+#[cfg(feature = "dhat-heap")]
 use common::{
     bench_principal, synthesize_request, synthesize_snapshot, SnapshotShape, NOW_MS, PROJECT_ID,
     SNAPSHOT_VERSION,
@@ -36,6 +37,10 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 const ITERATIONS: usize = 1_000;
 
 #[cfg(feature = "dhat-heap")]
+#[expect(
+    clippy::expect_used,
+    reason = "a benchmark that cannot build its fixture has nothing to measure"
+)]
 fn workload() {
     let snap = synthesize_snapshot(SnapshotShape::new(1_000, 1, 1.0));
     let req = synthesize_request(1);
@@ -85,7 +90,7 @@ fn main() {
         "bytes_per_decision": bytes_per_decision,
     });
     println!("DHAT_JSON_BEGIN");
-    println!("{}", serde_json::to_string_pretty(&json).unwrap());
+    println!("{json:#}");
     println!("DHAT_JSON_END");
 }
 
@@ -108,6 +113,6 @@ fn main() {
         "note": "feature dhat-heap was off; rerun with --features dhat-heap"
     });
     println!("DHAT_JSON_BEGIN");
-    println!("{}", serde_json::to_string_pretty(&json).unwrap());
+    println!("{json:#}");
     println!("DHAT_JSON_END");
 }

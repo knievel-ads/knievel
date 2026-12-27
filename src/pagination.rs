@@ -19,12 +19,12 @@
 //! Documented in `API.md`.
 
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 pub const DEFAULT_LIMIT: i64 = 50;
 pub const MAX_LIMIT: i64 = 500;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct CursorState {
     /// Resource literal — server validates this matches the
     /// endpoint to catch cursor-cross-resource replay.
@@ -38,18 +38,24 @@ struct CursorState {
 pub enum PaginationError {
     InvalidLimit(String),
     InvalidCursor(String),
+    CursorEncoding(base64::DecodeError),
+    CursorShape(serde_json::Error),
 }
 
 impl PaginationError {
     pub fn code(&self) -> &'static str {
         match self {
             PaginationError::InvalidLimit(_) => "invalid_limit",
-            PaginationError::InvalidCursor(_) => "invalid_cursor",
+            PaginationError::CursorEncoding(_)
+            | PaginationError::CursorShape(_)
+            | PaginationError::InvalidCursor(_) => "invalid_cursor",
         }
     }
     pub fn message(&self) -> &str {
         match self {
             PaginationError::InvalidLimit(s) | PaginationError::InvalidCursor(s) => s,
+            PaginationError::CursorEncoding(_) => "not valid base64url",
+            PaginationError::CursorShape(_) => "not a knievel cursor",
         }
     }
 }
@@ -129,16 +135,16 @@ pub fn next_cursor<T>(
 }
 
 fn encode(state: &CursorState) -> String {
-    let json = serde_json::to_vec(state).expect("CursorState always serializes");
+    let json = serde_json::json!({ "kind": state.kind, "last_id": state.last_id }).to_string();
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
 }
 
 fn decode(raw: &str, expected_kind: &str) -> Result<CursorState, PaginationError> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(raw.as_bytes())
-        .map_err(|_| PaginationError::InvalidCursor("not valid base64url".into()))?;
-    let state: CursorState = serde_json::from_slice(&bytes)
-        .map_err(|_| PaginationError::InvalidCursor("not a knievel cursor".into()))?;
+        .map_err(PaginationError::CursorEncoding)?;
+    let state: CursorState =
+        serde_json::from_slice(&bytes).map_err(PaginationError::CursorShape)?;
     if state.kind != expected_kind {
         return Err(PaginationError::InvalidCursor(format!(
             "cursor kind {:?} does not match endpoint {:?}",

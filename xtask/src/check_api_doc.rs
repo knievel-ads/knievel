@@ -17,27 +17,30 @@
 use std::collections::HashSet;
 use std::fs;
 
-use anyhow::{anyhow, Context, Result};
+use crate::error::XtaskError;
 use regex::Regex;
 use serde_yaml::Value;
 
 /// Normalize paths so spec-side `{project_id}` and doc-side
 /// `{projectId}` compare equal: every `{...}` becomes `{}`.
-fn normalize(path: &str) -> String {
-    let re = Regex::new(r"\{[^}]*\}").unwrap();
-    re.replace_all(path, "{}").into_owned()
+fn normalize(parameter: &Regex, path: &str) -> String {
+    parameter.replace_all(path, "{}").into_owned()
 }
 
 const SPEC_PATH: &str = "openapi.yaml";
 const DOC_PATH: &str = "API.md";
 
-pub fn run() -> Result<()> {
-    let spec_paths =
-        collect_spec_paths(SPEC_PATH).with_context(|| format!("reading {SPEC_PATH}"))?;
-    let documented =
-        collect_documented_paths(DOC_PATH).with_context(|| format!("reading {DOC_PATH}"))?;
+pub fn run() -> Result<(), XtaskError> {
+    let spec_paths = collect_spec_paths(SPEC_PATH)
+        .map_err(|e| XtaskError::step(format!("reading {SPEC_PATH}"), e))?;
+    let documented = collect_documented_paths(DOC_PATH)
+        .map_err(|e| XtaskError::step(format!("reading {DOC_PATH}"), e))?;
 
-    let documented_norm: HashSet<String> = documented.iter().map(|d| normalize(d)).collect();
+    let parameter = Regex::new(r"\{[^}]*\}")?;
+    let documented_norm: HashSet<String> = documented
+        .iter()
+        .map(|d| normalize(&parameter, d))
+        .collect();
 
     // One-way gate: every spec path must be in API.md, but
     // API.md is allowed to document future / system / aspirational
@@ -48,7 +51,7 @@ pub fn run() -> Result<()> {
     // which rots faster than it helps.
     let undocumented: Vec<&String> = spec_paths
         .iter()
-        .filter(|p| !documented_norm.contains(&normalize(p)))
+        .filter(|p| !documented_norm.contains(&normalize(&parameter, p)))
         .collect();
 
     let mut errors: Vec<String> = Vec::new();
@@ -66,20 +69,25 @@ pub fn run() -> Result<()> {
         for e in &errors {
             eprintln!("{e}");
         }
-        Err(anyhow!("{} doc-coverage error(s)", errors.len()))
+        Err(XtaskError::Check(format!(
+            "{} doc-coverage error(s)",
+            errors.len()
+        )))
     }
 }
 
 /// Read `openapi.yaml` and return every `paths:` key. We compare
 /// path strings as-is (with `{param}` substitutions) — `API.md`
 /// uses the same `{projectId}` shape.
-fn collect_spec_paths(path: &str) -> Result<Vec<String>> {
-    let raw = fs::read_to_string(path)?;
-    let value: Value = serde_yaml::from_str(&raw)?;
+fn collect_spec_paths(path: &str) -> Result<Vec<String>, XtaskError> {
+    let raw =
+        fs::read_to_string(path).map_err(|e| XtaskError::step(format!("reading {path}"), e))?;
+    let value: Value =
+        serde_yaml::from_str(&raw).map_err(|e| XtaskError::step(format!("parsing {path}"), e))?;
     let paths = value
         .get("paths")
         .and_then(Value::as_mapping)
-        .ok_or_else(|| anyhow!("{path} has no `paths:` mapping"))?;
+        .ok_or_else(|| XtaskError::Check(format!("{path} has no `paths:` mapping")))?;
     let mut out: Vec<String> = paths
         .keys()
         .filter_map(|k| k.as_str().map(str::to_owned))
@@ -93,8 +101,9 @@ fn collect_spec_paths(path: &str) -> Result<Vec<String>> {
 /// path that starts with `/`, because the doc uses several table
 /// shapes (`| GET | path | desc |`, `| POST | path | desc |`,
 /// short summary lines, etc.).
-fn collect_documented_paths(path: &str) -> Result<HashSet<String>> {
-    let raw = fs::read_to_string(path)?;
+fn collect_documented_paths(path: &str) -> Result<HashSet<String>, XtaskError> {
+    let raw =
+        fs::read_to_string(path).map_err(|e| XtaskError::step(format!("reading {path}"), e))?;
     let mut documented: HashSet<String> = HashSet::new();
     for line in raw.lines() {
         // Look for paths inside backticks. Inner content may be a

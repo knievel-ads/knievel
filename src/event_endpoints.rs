@@ -21,8 +21,6 @@
 //!
 //! Spec refs: `API.md` § 4, `REQUIREMENTS.md` § 6.3.
 
-#![allow(dead_code)]
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use poem::http::{header, StatusCode};
@@ -215,7 +213,7 @@ fn verify_against_snapshot(
     // O(N projects). The wire layout puts project_id at the head
     // of the record, so we peek at it from the unauthenticated
     // base64 prefix.
-    let project_id = peek_project_id(signed).ok_or(VerifyError::Malformed)?;
+    let project_id = hmac::unverified_project_id(signed).ok_or(VerifyError::Malformed)?;
     let project = snap
         .projects
         .get(&project_id)
@@ -235,25 +233,6 @@ fn verify_against_snapshot(
     Ok((payload, project_id, project.org_id_for_event.clone()))
 }
 
-/// Peek `project_id` out of the signed blob without verifying.
-/// The base64 prefix decodes to the binary record from
-/// `hmac.rs::pack_record`, whose first byte is the
-/// length-prefixed project_id.
-fn peek_project_id(signed: &str) -> Option<String> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-    let (r_b64, _m_b64) = signed.split_once('.')?;
-    let record = URL_SAFE_NO_PAD.decode(r_b64).ok()?;
-    if record.is_empty() {
-        return None;
-    }
-    let pid_len = record[0] as usize;
-    if record.len() < 1 + pid_len {
-        return None;
-    }
-    String::from_utf8(record[1..1 + pid_len].to_vec()).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,16 +249,19 @@ mod tests {
             nonce: [0u8; 8],
         };
         let signed = hmac::sign(&p, b"secret");
-        let pid = peek_project_id(&signed).unwrap();
+        let pid = hmac::unverified_project_id(&signed).unwrap();
         assert_eq!(pid, "pj_demo000001");
     }
 
     #[test]
     fn peek_returns_none_on_garbage() {
-        assert!(peek_project_id("not-a-blob").is_none());
+        assert!(hmac::unverified_project_id("not-a-blob").is_none());
         // "AAAA.BBBB" decodes to 3 bytes "\0\0\0"; pid_len = 0,
         // returns Some("").
-        assert_eq!(peek_project_id("AAAA.BBBB"), Some(String::new()));
+        assert_eq!(
+            hmac::unverified_project_id("AAAA.BBBB"),
+            Some(String::new())
+        );
     }
 
     #[test]

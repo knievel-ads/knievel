@@ -74,12 +74,12 @@ pub async fn open_project_tx<'p>(
     // gates the row.
     let mut tx = db::begin_bound(pool, &principal.org_id, None)
         .await
-        .map_err(|_| AuthzError::Internal)?;
+        .map_err(authorization_query_failed)?;
     let row: Option<(String,)> = sqlx::query_as("SELECT id FROM knievel.projects WHERE id = $1")
         .bind(path_project_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|_| AuthzError::Internal)?;
+        .map_err(authorization_query_failed)?;
     if row.is_none() {
         return Err(AuthzError::WrongTenant);
     }
@@ -87,7 +87,7 @@ pub async fn open_project_tx<'p>(
         .bind(path_project_id)
         .execute(&mut *tx)
         .await
-        .map_err(|_| AuthzError::Internal)?;
+        .map_err(authorization_query_failed)?;
     Ok(tx)
 }
 
@@ -129,6 +129,11 @@ pub async fn open_org_tx<'p>(
     }
     let tx = db::begin_bound(pool, &principal.org_id, None)
         .await
-        .map_err(|_| AuthzError::Internal)?;
+        .map_err(authorization_query_failed)?;
     Ok(tx)
+}
+
+fn authorization_query_failed(error: sqlx::Error) -> AuthzError {
+    tracing::error!(error = %error, "authorization query failed");
+    AuthzError::Internal
 }

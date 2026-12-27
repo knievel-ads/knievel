@@ -13,8 +13,8 @@
 //!
 //! Skipped when `DATABASE_URL` is not set.
 
-use anyhow::Result;
 use testlib::tenant::begin_bound;
+use testlib::Result;
 
 #[tokio::test]
 async fn audit_log_is_append_only_and_tenant_scoped() -> Result<()> {

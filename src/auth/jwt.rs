@@ -26,9 +26,8 @@
 //! Spec refs: `AUTH.md` "JWTs", "JWKS handling", "Startup
 //! Linting and Effective-Policy Visibility."
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
+use std::error::Error;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -200,14 +199,9 @@ pub fn validate(
     if parts.len() != 3 {
         return Err(JwtError::Malformed);
     }
-    let header_bytes = URL_SAFE_NO_PAD
-        .decode(parts[0])
-        .map_err(|_| JwtError::Malformed)?;
-    let payload_bytes = URL_SAFE_NO_PAD
-        .decode(parts[1])
-        .map_err(|_| JwtError::Malformed)?;
-    let header: JwtHeader =
-        serde_json::from_slice(&header_bytes).map_err(|_| JwtError::Malformed)?;
+    let header_bytes = URL_SAFE_NO_PAD.decode(parts[0]).map_err(malformed)?;
+    let payload_bytes = URL_SAFE_NO_PAD.decode(parts[1]).map_err(malformed)?;
+    let header: JwtHeader = serde_json::from_slice(&header_bytes).map_err(malformed)?;
 
     // Algorithm allow-list check happens before issuer lookup
     // because `alg: none` is rejected unconditionally — never
@@ -224,8 +218,7 @@ pub fn validate(
         return Err(JwtError::MissingKid);
     }
 
-    let standard: StandardClaims =
-        serde_json::from_slice(&payload_bytes).map_err(|_| JwtError::Malformed)?;
+    let standard: StandardClaims = serde_json::from_slice(&payload_bytes).map_err(malformed)?;
     let policy = policies
         .iter()
         .find(|p| p.issuer == standard.iss)
@@ -257,12 +250,11 @@ pub fn validate(
     // Authz claim: prefer the verbatim `knievel` claim; fall back to
     // claim_mapping rules when the token lacks it (e.g. Kubernetes SA
     // tokens, which carry no `knievel` claim).
-    let payload: serde_json::Value =
-        serde_json::from_slice(&payload_bytes).map_err(|_| JwtError::Malformed)?;
+    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).map_err(malformed)?;
     match payload.get(&policy.claim) {
         Some(raw_claim) => {
             let claim: KnievelClaim =
-                serde_json::from_value(raw_claim.clone()).map_err(|_| JwtError::ClaimMalformed)?;
+                serde_json::from_value(raw_claim.clone()).map_err(claim_malformed)?;
             principal_from_knievel_claim(claim, standard.sub.as_deref())
         }
         None if !policy.claim_mapping.rules.is_empty() => principal_from_claim_mapping(
@@ -280,7 +272,10 @@ fn audience_contains(aud: &serde_json::Value, want: &str) -> bool {
         serde_json::Value::Array(items) => items
             .iter()
             .any(|v| v.as_str().map(|s| s == want).unwrap_or(false)),
-        _ => false,
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Object(_) => false,
     }
 }
 
@@ -303,7 +298,7 @@ fn principal_from_knievel_claim(
         "project" => Scope::Project,
         _ => return Err(JwtError::ClaimMalformed),
     };
-    let role: Role = claim.role.parse().map_err(|_| JwtError::ClaimMalformed)?;
+    let role: Role = claim.role.parse().map_err(claim_malformed)?;
     Ok(Principal {
         actor_id: format!("jwt:{}", sub.unwrap_or_default()),
         org_id: claim.org_id,
@@ -337,11 +332,7 @@ fn principal_from_claim_mapping(
         "project" => Scope::Project,
         _ => return Err(JwtError::ClaimMalformed),
     };
-    let role: Role = rule
-        .principal
-        .role
-        .parse()
-        .map_err(|_| JwtError::ClaimMalformed)?;
+    let role: Role = rule.principal.role.parse().map_err(claim_malformed)?;
     Ok(Principal {
         actor_id: format!("jwt:{}", sub.unwrap_or_default()),
         org_id: rule.principal.org_id.clone(),
@@ -380,12 +371,30 @@ struct JwtVerifierInner {
 /// to `JwtError::Signature` at the verifier surface so callers see
 /// a single "couldn't verify" outcome and don't have to discriminate
 /// between transport-layer and crypto-layer failures.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum JwksError {
-    DiscoveryFailed,
-    FetchFailed,
-    ParseFailed,
+    #[error("OIDC discovery failed")]
+    Discovery(#[source] reqwest::Error),
+    #[error("OIDC discovery document has no jwks_uri")]
+    NoJwksUri,
+    #[error("JWKS fetch failed")]
+    Fetch(#[source] reqwest::Error),
+    #[error("JWKS document has no keys")]
+    NoKeys,
+    #[error("JWKS keys are malformed")]
+    Parse(#[source] serde_json::Error),
+    #[error("JWKS has no key with this kid")]
     KeyNotFound,
+}
+
+fn malformed(cause: impl Error) -> JwtError {
+    tracing::debug!(error = %cause, "JWT is malformed");
+    JwtError::Malformed
+}
+
+fn claim_malformed(cause: impl Error) -> JwtError {
+    tracing::debug!(error = %cause, "JWT authorization claim is malformed");
+    JwtError::ClaimMalformed
 }
 
 impl JwtVerifier {
@@ -422,7 +431,7 @@ impl JwtVerifier {
     pub async fn verify(&self, token: &str) -> Result<Principal, JwtError> {
         // Cheap header parse first — gives us alg/kid for fast-fail
         // on `none`/HS*/missing-kid before any HTTP.
-        let header = jsonwebtoken::decode_header(token).map_err(|_| JwtError::Malformed)?;
+        let header = jsonwebtoken::decode_header(token).map_err(malformed)?;
         if matches!(
             header.alg,
             Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512
@@ -437,11 +446,8 @@ impl JwtVerifier {
         if parts.len() != 3 {
             return Err(JwtError::Malformed);
         }
-        let payload_bytes = URL_SAFE_NO_PAD
-            .decode(parts[1])
-            .map_err(|_| JwtError::Malformed)?;
-        let standard: StandardClaims =
-            serde_json::from_slice(&payload_bytes).map_err(|_| JwtError::Malformed)?;
+        let payload_bytes = URL_SAFE_NO_PAD.decode(parts[1]).map_err(malformed)?;
+        let standard: StandardClaims = serde_json::from_slice(&payload_bytes).map_err(malformed)?;
         let policy = self
             .inner
             .policies
@@ -483,6 +489,10 @@ impl JwtVerifier {
         let token_data = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
             .map_err(|err| {
                 use jsonwebtoken::errors::ErrorKind::*;
+                #[expect(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "jsonwebtoken adds error kinds without notice, and each refuses the token"
+                )]
                 match err.kind() {
                     InvalidAudience => JwtError::Audience,
                     InvalidIssuer => JwtError::Issuer,
@@ -499,8 +509,8 @@ impl JwtVerifier {
         // to claim_mapping rules when the token lacks it (k8s SA tokens).
         match token_data.claims.get(&policy.claim) {
             Some(raw_claim) => {
-                let claim: KnievelClaim = serde_json::from_value(raw_claim.clone())
-                    .map_err(|_| JwtError::ClaimMalformed)?;
+                let claim: KnievelClaim =
+                    serde_json::from_value(raw_claim.clone()).map_err(claim_malformed)?;
                 principal_from_knievel_claim(claim, standard.sub.as_deref())
             }
             None if !policy.claim_mapping.rules.is_empty() => principal_from_claim_mapping(
@@ -551,15 +561,15 @@ impl JwtVerifier {
                 .get(&cfg_url)
                 .send()
                 .await
-                .map_err(|_| JwksError::DiscoveryFailed)?
+                .map_err(JwksError::Discovery)?
                 .error_for_status()
-                .map_err(|_| JwksError::DiscoveryFailed)?
+                .map_err(JwksError::Discovery)?
                 .json()
                 .await
-                .map_err(|_| JwksError::DiscoveryFailed)?;
+                .map_err(JwksError::Discovery)?;
             cfg.get("jwks_uri")
                 .and_then(|v| v.as_str())
-                .ok_or(JwksError::DiscoveryFailed)?
+                .ok_or(JwksError::NoJwksUri)?
                 .to_string()
         };
 
@@ -569,14 +579,14 @@ impl JwtVerifier {
             .get(&jwks_url)
             .send()
             .await
-            .map_err(|_| JwksError::FetchFailed)?
+            .map_err(JwksError::Fetch)?
             .error_for_status()
-            .map_err(|_| JwksError::FetchFailed)?
+            .map_err(JwksError::Fetch)?
             .json()
             .await
-            .map_err(|_| JwksError::FetchFailed)?;
-        let keys_raw = body.get("keys").cloned().ok_or(JwksError::ParseFailed)?;
-        serde_json::from_value(keys_raw).map_err(|_| JwksError::ParseFailed)
+            .map_err(JwksError::Fetch)?;
+        let keys_raw = body.get("keys").cloned().ok_or(JwksError::NoKeys)?;
+        serde_json::from_value(keys_raw).map_err(JwksError::Parse)
     }
 }
 

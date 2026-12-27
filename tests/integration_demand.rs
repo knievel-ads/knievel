@@ -7,8 +7,8 @@
 //!
 //! Skipped when `DATABASE_URL` is not set.
 
-use anyhow::Result;
 use testlib::tenant::begin_bound;
+use testlib::Result;
 
 #[tokio::test]
 async fn rls_isolates_demand_inventory_taxonomy_across_projects() -> Result<()> {

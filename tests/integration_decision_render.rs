@@ -15,10 +15,10 @@
 //!
 //! Skipped (with a warning) when `DATABASE_URL` is not set.
 
-use anyhow::Result;
 use poem::test::TestClient;
 use poem::EndpointExt;
 use serde_json::json;
+use testlib::Result;
 
 use knievel::cli::seed_demo::{run, SeedDemoArgs, SeedDemoOutput};
 use knievel::snapshot::{load_snapshot, SnapshotStore};
@@ -32,14 +32,14 @@ fn skip_if_no_db() -> bool {
 }
 
 async fn seed(db_url: &str, org: &str, project: &str, token: &str) -> Result<SeedDemoOutput> {
-    run(SeedDemoArgs {
+    Ok(run(SeedDemoArgs {
         database_url: db_url.to_string(),
         org_external_id: org.to_string(),
         project_external_id: project.to_string(),
         token: Some(token.to_string()),
         write_token_to: None,
     })
-    .await
+    .await?)
 }
 
 /// Insert a Liquid creative-template + a `templated` creative that

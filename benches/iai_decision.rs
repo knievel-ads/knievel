@@ -18,6 +18,11 @@
 //!     sudo apt-get install -y valgrind
 //!     cargo bench --bench iai_decision
 
+#![expect(
+    clippy::expect_used,
+    reason = "a benchmark that cannot build its fixture has nothing to measure"
+)]
+
 use std::sync::OnceLock;
 
 use std::hint::black_box;
@@ -28,6 +33,7 @@ use knievel::auth::Principal;
 use knievel::decisions::{decide_pure, DecisionsRequest};
 use knievel::snapshot::ProjectSnapshot;
 
+#[expect(dead_code, reason = "each benchmark uses part of the shared fixture")]
 mod common;
 use common::{
     bench_principal, synthesize_force_request, synthesize_request, synthesize_snapshot,

@@ -17,7 +17,19 @@
 //! auto-escaped, matching the spec's example templates which inject
 //! `values.*` into HTML attributes raw. A size cap bounds runaway output.
 
-use anyhow::{Context, Result};
+#[derive(Debug, thiserror::Error)]
+pub enum RenderError {
+    #[error("building liquid parser")]
+    Parser(#[source] liquid::Error),
+    #[error("building liquid globals")]
+    Globals(#[source] liquid::Error),
+    #[error("parsing liquid template")]
+    Parse(#[source] liquid::Error),
+    #[error("rendering liquid template")]
+    Render(#[source] liquid::Error),
+    #[error("rendered creative exceeds {max} bytes ({rendered} rendered)")]
+    TooLarge { max: usize, rendered: usize },
+}
 
 /// Cap on rendered output bytes — a coarse guard against a runaway
 /// template. Per-template render-time caps are a follow-up.
@@ -36,10 +48,10 @@ pub struct RenderCtx<'a> {
 /// A Liquid parser with only the standard library — no partials, so no
 /// `include`/filesystem/network tags are reachable. Mirrors the
 /// parse-on-write parser in `creative_templates.rs`.
-pub fn parser() -> liquid::Parser {
+pub fn parser() -> Result<liquid::Parser, RenderError> {
     liquid::ParserBuilder::with_stdlib()
         .build()
-        .expect("liquid stdlib parser construction")
+        .map_err(RenderError::Parser)
 }
 
 /// Render a `templated` creative's Liquid `source` against `values` plus
@@ -49,7 +61,7 @@ pub fn render_templated(
     source: &str,
     values: &serde_json::Value,
     ctx: RenderCtx<'_>,
-) -> Result<String> {
+) -> Result<String, RenderError> {
     let globals = liquid::to_object(&serde_json::json!({
         "values": values,
         "ad": {
@@ -60,19 +72,16 @@ pub fn render_templated(
         "placement": { "id": ctx.placement_id },
         "decision": { "snapshot_version": ctx.snapshot_version },
     }))
-    .context("building liquid globals")?;
+    .map_err(RenderError::Globals)?;
 
-    let template = parser().parse(source).context("parsing liquid template")?;
-    let out = template
-        .render(&globals)
-        .context("rendering liquid template")?;
+    let template = parser()?.parse(source).map_err(RenderError::Parse)?;
+    let out = template.render(&globals).map_err(RenderError::Render)?;
 
     if out.len() > MAX_OUTPUT_BYTES {
-        anyhow::bail!(
-            "rendered creative exceeds {} bytes ({} rendered)",
-            MAX_OUTPUT_BYTES,
-            out.len()
-        );
+        return Err(RenderError::TooLarge {
+            max: MAX_OUTPUT_BYTES,
+            rendered: out.len(),
+        });
     }
     Ok(out)
 }

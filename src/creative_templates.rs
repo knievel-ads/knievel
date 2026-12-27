@@ -11,7 +11,7 @@
 //! Spec refs: `API.md` § 3.6, `REQUIREMENTS.md` § 12 cross-cutting
 //! risk (1).
 
-#![allow(clippy::large_enum_variant)]
+use std::error::Error;
 
 use poem::web::Data;
 use poem_openapi::{
@@ -25,6 +25,7 @@ use crate::auth::security::BearerAuth;
 use crate::auth::Role;
 use crate::handlers::{open_project_tx, AuthzError};
 use crate::orgs::{ErrorBody, ErrorEnvelope};
+use crate::rendering::{self, RenderError};
 use crate::state::AppState;
 
 pub struct CreativeTemplatesApi;
@@ -109,11 +110,11 @@ pub(crate) fn validate_template_pair(
             // Parse-on-write so a bad source can't sneak through to
             // decision time. We don't render here — that happens
             // per-decision, post-snapshot.
-            let parser = liquid::ParserBuilder::with_stdlib()
-                .build()
-                .expect("liquid stdlib parser construction");
-            if let Err(e) = parser.parse(src) {
-                let msg = format!("template parse error: {e}");
+            let parsed = rendering::parser()
+                .and_then(|parser| parser.parse(src).map_err(RenderError::Parse));
+            if let Err(e) = parsed {
+                let cause = e.source().map(ToString::to_string).unwrap_or_default();
+                let msg = format!("template parse error: {cause}");
                 return Err(err("template_parse_error", &msg));
             }
             Ok(Some(eng.to_string()))

@@ -3,9 +3,9 @@
 //! reader-or-higher bearer scoped to the org in the path;
 //! cross-tenant access returns 403 wrong_tenant.
 
-use anyhow::Result;
 use poem::test::TestClient;
 use poem::EndpointExt;
+use testlib::Result;
 
 fn build_app(pool: sqlx::PgPool) -> impl poem::Endpoint {
     let state = knievel::state::AppState::new().with_db(pool);

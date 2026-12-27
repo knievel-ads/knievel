@@ -17,6 +17,7 @@ use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criteri
 
 use knievel::selection::{filter, priority, weighted_random, BlockSet, Placement};
 
+#[expect(dead_code, reason = "each benchmark uses part of the shared fixture")]
 mod common;
 use common::{synthesize_snapshot, SnapshotShape, AD_TYPE, NOW_MS, SITE_ID};
 

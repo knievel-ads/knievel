@@ -24,14 +24,33 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
-use crate::auth::opaque;
+use crate::auth::opaque::{self, OpaqueError};
 use crate::db;
+use crate::error::DbError;
 use crate::taxonomy;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SeedError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error(transparent)]
+    Sql(#[from] sqlx::Error),
+    #[error("invalid --token")]
+    InvalidToken(#[source] OpaqueError),
+    #[error("--token must be org-scoped (kvl_<env>_org_<id>_<secret>)")]
+    TokenScope,
+    #[error("hashing token secret")]
+    HashToken(#[source] OpaqueError),
+    #[error("writing token file {}", path.display())]
+    WriteToken {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
 
 /// Inputs to `seed-demo`. The CLI populates this from clap; the
 /// integration test populates it directly.
@@ -65,7 +84,7 @@ pub struct SeedDemoOutput {
     pub token: String,
 }
 
-pub async fn run(args: SeedDemoArgs) -> Result<SeedDemoOutput> {
+pub async fn run(args: SeedDemoArgs) -> Result<SeedDemoOutput, SeedError> {
     let pool = connect(&args.database_url).await?;
 
     let (org_id, _) = upsert_org(&pool, &args.org_external_id, "Demo Org").await?;
@@ -86,7 +105,7 @@ pub async fn run(args: SeedDemoArgs) -> Result<SeedDemoOutput> {
         let mut tx = db::begin_bound(&pool, &org_id, Some(&project_id)).await?;
         taxonomy::seed_default_taxonomy(&mut tx, &org_id, &project_id)
             .await
-            .context("seeding default taxonomy")?;
+            .map_err(|e| DbError::during("seeding default taxonomy", e))?;
         tx.commit().await?;
     }
 
@@ -110,7 +129,7 @@ pub async fn run(args: SeedDemoArgs) -> Result<SeedDemoOutput> {
     let token = upsert_token(&pool, &org_id, args.token.as_deref(), "seed-demo bootstrap").await?;
 
     if let Some(path) = args.write_token_to.as_deref() {
-        write_token_file(path, &token).context("writing token file")?;
+        write_token_file(path, &token)?;
     }
 
     Ok(SeedDemoOutput {
@@ -129,7 +148,7 @@ pub async fn run(args: SeedDemoArgs) -> Result<SeedDemoOutput> {
     })
 }
 
-pub(crate) async fn connect(url: &str) -> Result<PgPool> {
+pub(crate) async fn connect(url: &str) -> Result<PgPool, SeedError> {
     PgPoolOptions::new()
         .max_connections(2)
         .after_connect(|conn, _| {
@@ -142,7 +161,7 @@ pub(crate) async fn connect(url: &str) -> Result<PgPool> {
         })
         .connect(url)
         .await
-        .context("connecting to Postgres")
+        .map_err(|e| DbError::during("connecting to Postgres", e).into())
 }
 
 /// Upsert an org by deterministically deriving its `id` from
@@ -164,7 +183,7 @@ pub(crate) async fn upsert_org(
     pool: &PgPool,
     external_id: &str,
     display_name: &str,
-) -> Result<(String, bool)> {
+) -> Result<(String, bool), SeedError> {
     let id = derive_org_id(external_id);
     let mut tx = db::begin_bound(pool, &id, None).await?;
     let was_new: bool = sqlx::query_scalar(
@@ -179,7 +198,7 @@ pub(crate) async fn upsert_org(
     .bind(display_name)
     .fetch_one(&mut *tx)
     .await
-    .context("upsert org")?;
+    .map_err(|e| DbError::during("upsert org", e))?;
     tx.commit().await?;
     Ok((id, was_new))
 }
@@ -188,7 +207,11 @@ pub(crate) async fn upsert_org(
 /// RLS-bound on `knievel.org_id` (we know it by now), so a SELECT
 /// finds the existing row when present. Falls back to insert with
 /// a derived id when missing.
-async fn upsert_project(pool: &PgPool, org_id: &str, external_id: &str) -> Result<(String, bool)> {
+async fn upsert_project(
+    pool: &PgPool,
+    org_id: &str,
+    external_id: &str,
+) -> Result<(String, bool), SeedError> {
     let mut tx = db::begin_bound(pool, org_id, None).await?;
     if let Some(id) = sqlx::query_scalar::<_, String>(
         "SELECT id FROM knievel.projects WHERE org_id = $1 AND external_id = $2",
@@ -197,7 +220,7 @@ async fn upsert_project(pool: &PgPool, org_id: &str, external_id: &str) -> Resul
     .bind(external_id)
     .fetch_optional(&mut *tx)
     .await
-    .context("lookup project")?
+    .map_err(|e| DbError::during("lookup project", e))?
     {
         tx.commit().await?;
         return Ok((id, false));
@@ -213,7 +236,7 @@ async fn upsert_project(pool: &PgPool, org_id: &str, external_id: &str) -> Resul
     .bind(external_id)
     .execute(&mut *tx)
     .await
-    .context("insert project")?;
+    .map_err(|e| DbError::during("insert project", e))?;
     tx.commit().await?;
     Ok((id, true))
 }
@@ -238,7 +261,7 @@ async fn lookup_default_taxonomy(
     pool: &PgPool,
     org_id: &str,
     project_id: &str,
-) -> Result<(i64, i64)> {
+) -> Result<(i64, i64), SeedError> {
     let mut tx = db::begin_bound(pool, org_id, Some(project_id)).await?;
     let priority_id: i64 = sqlx::query_scalar(
         "SELECT id FROM knievel.priorities
@@ -247,7 +270,7 @@ async fn lookup_default_taxonomy(
     .bind(project_id)
     .fetch_one(&mut *tx)
     .await
-    .context("lookup Standard priority")?;
+    .map_err(|e| DbError::during("lookup Standard priority", e))?;
     let ad_type_id: i64 = sqlx::query_scalar(
         "SELECT id FROM knievel.ad_types
          WHERE project_id = $1 AND name = 'Medium Rectangle'",
@@ -255,7 +278,7 @@ async fn lookup_default_taxonomy(
     .bind(project_id)
     .fetch_one(&mut *tx)
     .await
-    .context("lookup Medium Rectangle ad type")?;
+    .map_err(|e| DbError::during("lookup Medium Rectangle ad type", e))?;
     tx.commit().await?;
     Ok((priority_id, ad_type_id))
 }
@@ -264,7 +287,7 @@ async fn lookup_default_taxonomy(
 /// `run` re-seed a project orphaned by an interrupted earlier run
 /// (project row committed, taxonomy tx not) instead of skipping forever
 /// on the `project_was_new` guard. See knievel-ads/knievel#31.
-async fn taxonomy_seeded(pool: &PgPool, org_id: &str, project_id: &str) -> Result<bool> {
+async fn taxonomy_seeded(pool: &PgPool, org_id: &str, project_id: &str) -> Result<bool, SeedError> {
     let mut tx = db::begin_bound(pool, org_id, Some(project_id)).await?;
     let seeded: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM knievel.priorities WHERE project_id = $1)",
@@ -272,12 +295,16 @@ async fn taxonomy_seeded(pool: &PgPool, org_id: &str, project_id: &str) -> Resul
     .bind(project_id)
     .fetch_one(&mut *tx)
     .await
-    .context("check taxonomy seeded")?;
+    .map_err(|e| DbError::during("check taxonomy seeded", e))?;
     tx.commit().await?;
     Ok(seeded)
 }
 
-async fn upsert_advertiser(pool: &PgPool, org_id: &str, project_id: &str) -> Result<i64> {
+async fn upsert_advertiser(
+    pool: &PgPool,
+    org_id: &str,
+    project_id: &str,
+) -> Result<i64, SeedError> {
     let mut tx = db::begin_bound(pool, org_id, Some(project_id)).await?;
     if let Some(id) = sqlx::query_scalar::<_, i64>(
         "SELECT id FROM knievel.advertisers
@@ -307,7 +334,7 @@ async fn upsert_campaign(
     org_id: &str,
     project_id: &str,
     advertiser_id: i64,
-) -> Result<i64> {
+) -> Result<i64, SeedError> {
     let mut tx = db::begin_bound(pool, org_id, Some(project_id)).await?;
     if let Some(id) = sqlx::query_scalar::<_, i64>(
         "SELECT id FROM knievel.campaigns
@@ -342,7 +369,7 @@ async fn upsert_flight(
     campaign_id: i64,
     priority_id: i64,
     ad_type_id: i64,
-) -> Result<i64> {
+) -> Result<i64, SeedError> {
     let mut tx = db::begin_bound(pool, org_id, Some(project_id)).await?;
     if let Some(id) = sqlx::query_scalar::<_, i64>(
         "SELECT id FROM knievel.flights
@@ -381,7 +408,7 @@ async fn upsert_creative(
     org_id: &str,
     project_id: &str,
     advertiser_id: i64,
-) -> Result<i64> {
+) -> Result<i64, SeedError> {
     let mut tx = db::begin_bound(pool, org_id, Some(project_id)).await?;
     if let Some(id) = sqlx::query_scalar::<_, i64>(
         "SELECT id FROM knievel.creatives
@@ -420,7 +447,7 @@ async fn upsert_ad(
     project_id: &str,
     flight_id: i64,
     creative_id: i64,
-) -> Result<i64> {
+) -> Result<i64, SeedError> {
     let mut tx = db::begin_bound(pool, org_id, Some(project_id)).await?;
     if let Some(id) = sqlx::query_scalar::<_, i64>(
         "SELECT id FROM knievel.ads
@@ -450,7 +477,7 @@ async fn upsert_ad(
     Ok(id)
 }
 
-async fn upsert_site(pool: &PgPool, org_id: &str, project_id: &str) -> Result<i64> {
+async fn upsert_site(pool: &PgPool, org_id: &str, project_id: &str) -> Result<i64, SeedError> {
     let mut tx = db::begin_bound(pool, org_id, Some(project_id)).await?;
     if let Some(id) = sqlx::query_scalar::<_, i64>(
         "SELECT id FROM knievel.sites
@@ -478,7 +505,12 @@ async fn upsert_site(pool: &PgPool, org_id: &str, project_id: &str) -> Result<i6
     Ok(id)
 }
 
-async fn upsert_zone(pool: &PgPool, org_id: &str, project_id: &str, site_id: i64) -> Result<i64> {
+async fn upsert_zone(
+    pool: &PgPool,
+    org_id: &str,
+    project_id: &str,
+    site_id: i64,
+) -> Result<i64, SeedError> {
     let mut tx = db::begin_bound(pool, org_id, Some(project_id)).await?;
     if let Some(id) = sqlx::query_scalar::<_, i64>(
         "SELECT id FROM knievel.zones
@@ -521,23 +553,21 @@ pub(crate) async fn upsert_token(
     org_id: &str,
     supplied: Option<&str>,
     display_name: &str,
-) -> Result<String> {
+) -> Result<String, SeedError> {
     let plaintext = match supplied {
         Some(t) => t.to_string(),
         None => {
-            let id_short = random_hex(6)?;
-            let secret = random_hex(16)?;
+            let id_short = random_hex(6);
+            let secret = random_hex(16);
             format!("kvl_dev_org_{id_short}_{secret}")
         }
     };
-    let parsed = opaque::parse(&plaintext).map_err(|e| anyhow!("invalid --token: {e}"))?;
+    let parsed = opaque::parse(&plaintext).map_err(SeedError::InvalidToken)?;
     if parsed.scope != "org" {
-        return Err(anyhow!(
-            "--token must be org-scoped (kvl_<env>_org_<id>_<secret>)"
-        ));
+        return Err(SeedError::TokenScope);
     }
     let db_id = parsed.db_id();
-    let hash = opaque::hash(parsed.secret).context("hashing token secret")?;
+    let hash = opaque::hash(parsed.secret).map_err(SeedError::HashToken)?;
 
     let mut tx = db::begin_bound(pool, org_id, None).await?;
     // ON CONFLICT updates the secret hash so re-running with the
@@ -556,12 +586,12 @@ pub(crate) async fn upsert_token(
     .bind(&hash)
     .execute(&mut *tx)
     .await
-    .context("upsert api_token")?;
+    .map_err(|e| DbError::during("upsert api_token", e))?;
     tx.commit().await?;
     Ok(plaintext)
 }
 
-pub(crate) fn write_token_file(path: &Path, token: &str) -> Result<()> {
+pub(crate) fn write_token_file(path: &Path, token: &str) -> Result<(), SeedError> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -570,18 +600,19 @@ pub(crate) fn write_token_file(path: &Path, token: &str) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts
+    let written = opts
         .open(path)
-        .with_context(|| format!("opening {} for write", path.display()))?;
-    f.write_all(token.as_bytes())?;
-    f.write_all(b"\n")?;
-    Ok(())
+        .and_then(|mut file| writeln!(file, "{token}"));
+    written.map_err(|source| SeedError::WriteToken {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
-pub(crate) fn random_hex(bytes: usize) -> Result<String> {
+pub(crate) fn random_hex(bytes: usize) -> String {
     use argon2::password_hash::rand_core::{OsRng, RngCore};
     let mut buf = vec![0u8; bytes];
     let mut rng = OsRng;
     rng.fill_bytes(&mut buf);
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }

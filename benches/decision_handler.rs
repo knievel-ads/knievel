@@ -22,6 +22,11 @@
 //!   * `force_override` — `force.adId` substitution path.
 //!   * `blocked` — heavy block-set, no other targeting.
 
+#![expect(
+    clippy::expect_used,
+    reason = "a benchmark that cannot build its fixture has nothing to measure"
+)]
+
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 
 use knievel::decisions::decide_pure;

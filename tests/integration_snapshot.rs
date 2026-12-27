@@ -6,9 +6,9 @@
 //!
 //! Skipped (with a warning) when `DATABASE_URL` is not set.
 
-use anyhow::Result;
 use knievel::cli::seed_demo::{run, SeedDemoArgs};
 use knievel::snapshot::load_snapshot;
+use testlib::Result;
 
 #[tokio::test]
 async fn load_snapshot_reads_seeded_project_across_tenants() -> Result<()> {

@@ -8,14 +8,13 @@
 //!
 //! Spec refs: `REQUIREMENTS.md` § 7.6, `API.md` § 4.
 
-#![allow(dead_code)]
-
 use std::time::Duration;
 
-use anyhow::{Context, Result};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tokio::time::{interval, MissedTickBehavior};
+
+use crate::error::DbError;
 
 /// One event row queued for COPY. Field set mirrors the
 /// `events_raw` table from migration `0010_events_raw.sql`.
@@ -109,7 +108,9 @@ async fn flusher_loop(pool: PgPool, mut rx: mpsc::Receiver<Event>) {
                     // Sender side dropped. Flush whatever we
                     // have and exit.
                     if !batch.is_empty() {
-                        let _ = flush_batch(&pool, &batch).await;
+                        if let Err(e) = flush_batch(&pool, &batch).await {
+                            tracing::warn!(error = %e, batch_size = batch.len(), "events COPY failed; dropping batch");
+                        }
                         batch.clear();
                     }
                     break;
@@ -138,11 +139,14 @@ async fn flusher_loop(pool: PgPool, mut rx: mpsc::Receiver<Event>) {
 /// per-row INSERTs for v0 simplicity; `COPY` (binary or CSV)
 /// is the same shape and a follow-up optimization, deferred
 /// until the load-test (5.7) shows the INSERT path bottlenecking.
-async fn flush_batch(pool: &PgPool, batch: &[Event]) -> Result<()> {
+async fn flush_batch(pool: &PgPool, batch: &[Event]) -> Result<(), DbError> {
     if batch.is_empty() {
         return Ok(());
     }
-    let mut tx = pool.begin().await.context("events flusher begin")?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| DbError::during("events flusher begin", e))?;
     // We must bind the org_id GUC to satisfy the events_raw RLS
     // policy. Events from multiple orgs flow through the same
     // batch, so we set the GUC per row in a tiny prologue to
@@ -154,7 +158,7 @@ async fn flush_batch(pool: &PgPool, batch: &[Event]) -> Result<()> {
             .bind(&e.org_id)
             .execute(&mut *tx)
             .await
-            .context("events flusher bind org_id")?;
+            .map_err(|e| DbError::during("events flusher bind org_id", e))?;
         sqlx::query(
             "INSERT INTO knievel.events_raw
                  (ts, org_id, project_id, kind, placement_id, site_id, zone_id,
@@ -190,9 +194,11 @@ async fn flush_batch(pool: &PgPool, batch: &[Event]) -> Result<()> {
         .bind(e.snapshot_version)
         .execute(&mut *tx)
         .await
-        .context("events flusher insert")?;
+        .map_err(|e| DbError::during("events flusher insert", e))?;
     }
-    tx.commit().await.context("events flusher commit")?;
+    tx.commit()
+        .await
+        .map_err(|e| DbError::during("events flusher commit", e))?;
     Ok(())
 }
 

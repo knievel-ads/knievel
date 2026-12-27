@@ -8,14 +8,21 @@
 //!
 //! Spec: `REQUIREMENTS.md` § 7.4.
 
-#![allow(dead_code)]
-
 use std::time::Duration;
 
-use anyhow::{Context, Result};
 use sqlx::PgPool;
 
 use crate::leader::LeaderHandle;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PartitionError {
+    #[error("create partition {leaf}")]
+    Create { leaf: String, source: sqlx::Error },
+    #[error("alter partition {leaf} for RLS")]
+    EnableRls { leaf: String, source: sqlx::Error },
+    #[error("list partition leaves")]
+    List(#[source] sqlx::Error),
+}
 
 /// Days of future partitions to keep premade. With hourly
 /// maintenance ticks this means a leader outage of ≤ 4 days is
@@ -62,7 +69,7 @@ fn ymd_from_epoch(secs: i64) -> (i32, u32, u32) {
 /// Single maintenance pass: premake the next `PREMAKE_DAYS` days
 /// of partitions if missing, detach anything older than the
 /// retention window. Idempotent.
-pub async fn run_once(pool: &PgPool, retention_days: i64) -> Result<()> {
+pub async fn run_once(pool: &PgPool, retention_days: i64) -> Result<(), PartitionError> {
     let now_secs = epoch_secs_now();
     let today_start = day_start_secs(now_secs);
     for d in 0..PREMAKE_DAYS {
@@ -77,7 +84,10 @@ pub async fn run_once(pool: &PgPool, retention_days: i64) -> Result<()> {
         sqlx::query(&sql)
             .execute(pool)
             .await
-            .with_context(|| format!("create partition {leaf}"))?;
+            .map_err(|source| PartitionError::Create {
+                leaf: leaf.clone(),
+                source,
+            })?;
         // Each leaf needs RLS bound to the parent's policy. The
         // policy is inherited automatically by partition leaves;
         // ENABLE/FORCE flags are not, so re-apply them.
@@ -88,7 +98,10 @@ pub async fn run_once(pool: &PgPool, retention_days: i64) -> Result<()> {
         sqlx::query(&alter)
             .execute(pool)
             .await
-            .with_context(|| format!("alter partition {leaf} for RLS"))?;
+            .map_err(|source| PartitionError::EnableRls {
+                leaf: leaf.clone(),
+                source,
+            })?;
     }
     // Retention: detach anything that ends before
     // (now - retention_days). DETACH PARTITION CONCURRENTLY
@@ -108,7 +121,7 @@ pub async fn run_once(pool: &PgPool, retention_days: i64) -> Result<()> {
     )
     .fetch_all(pool)
     .await
-    .context("list partition leaves")?;
+    .map_err(PartitionError::List)?;
     for (leaf,) in rows {
         if leaf < cutoff_leaf && leaf.starts_with("events_raw_p") {
             let sql = format!("ALTER TABLE knievel.events_raw DETACH PARTITION knievel.{leaf}");
@@ -126,29 +139,23 @@ pub async fn run_once(pool: &PgPool, retention_days: i64) -> Result<()> {
 /// followers loop and check; only the leader actually runs the
 /// maintenance pass. Records a tick on the leader handle so the
 /// 3.22 watchdog stays satisfied.
-pub fn spawn(
-    pool: PgPool,
-    leader: LeaderHandle,
-    retention_days: i64,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(TICK_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            if !leader.is_leader() {
-                continue;
+pub async fn run(pool: PgPool, leader: LeaderHandle, retention_days: i64) {
+    let mut tick = tokio::time::interval(TICK_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if !leader.is_leader() {
+            continue;
+        }
+        match run_once(&pool, retention_days).await {
+            Ok(()) => {
+                leader.record_tick();
             }
-            match run_once(&pool, retention_days).await {
-                Ok(()) => {
-                    leader.record_tick().await;
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "partition maintenance failed");
-                }
+            Err(e) => {
+                tracing::error!(error = %e, "partition maintenance failed");
             }
         }
-    })
+    }
 }
 
 fn epoch_secs_now() -> i64 {

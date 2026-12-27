@@ -15,12 +15,20 @@
 //!
 //! Cleanup of expired rows is the leader's job (Phase 3.22).
 
-use anyhow::Result;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 
 pub const HEADER: &str = "Idempotency-Key";
+
+#[derive(Debug, Clone, Copy)]
+pub struct RequestKey<'a> {
+    pub org_id: &'a str,
+    pub project_id: Option<&'a str>,
+    pub key: &'a str,
+    pub route: &'a str,
+    pub body_hash: &'a str,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckResult {
@@ -39,7 +47,7 @@ pub enum CheckResult {
 /// body is serialized via `serde_json::to_vec` (no whitespace,
 /// stable for the type's `Serialize` impl) and SHA-256'd. Hex-
 /// encoded for storage.
-pub fn body_hash<T: Serialize>(body: &T) -> Result<String> {
+pub fn body_hash<T: Serialize>(body: &T) -> Result<String, serde_json::Error> {
     let canonical = serde_json::to_vec(body)?;
     let digest = Sha256::digest(&canonical);
     Ok(hex::encode(digest))
@@ -50,12 +58,8 @@ pub fn body_hash<T: Serialize>(body: &T) -> Result<String> {
 /// query to the bound tenant.
 pub async fn check(
     tx: &mut Transaction<'_, Postgres>,
-    org_id: &str,
-    project_id: Option<&str>,
-    key: &str,
-    route: &str,
-    body_hash: &str,
-) -> Result<CheckResult> {
+    request: &RequestKey<'_>,
+) -> Result<CheckResult, sqlx::Error> {
     let row: Option<(String, i32, Vec<u8>)> = sqlx::query_as(
         "SELECT body_hash, response_status, response_body
          FROM knievel.idempotency_keys
@@ -65,17 +69,17 @@ pub async fn check(
            AND route = $4
            AND expires_at > now()",
     )
-    .bind(org_id)
-    .bind(project_id)
-    .bind(key)
-    .bind(route)
+    .bind(request.org_id)
+    .bind(request.project_id)
+    .bind(request.key)
+    .bind(request.route)
     .fetch_optional(&mut **tx)
     .await?;
 
     match row {
         None => Ok(CheckResult::Fresh),
         Some((stored_hash, status, body)) => {
-            if stored_hash == body_hash {
+            if stored_hash == request.body_hash {
                 Ok(CheckResult::Replay {
                     status: status as u16,
                     body,
@@ -94,17 +98,12 @@ pub async fn check(
 /// struct would just shift the verbosity to the caller, since each
 /// field comes from a different source (path, header, request
 /// body, response).
-#[allow(clippy::too_many_arguments)]
 pub async fn store(
     tx: &mut Transaction<'_, Postgres>,
-    org_id: &str,
-    project_id: Option<&str>,
-    key: &str,
-    route: &str,
-    body_hash: &str,
+    request: &RequestKey<'_>,
     status: u16,
     body: &[u8],
-) -> Result<()> {
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO knievel.idempotency_keys
             (org_id, project_id, key, route, body_hash,
@@ -112,11 +111,11 @@ pub async fn store(
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT DO NOTHING",
     )
-    .bind(org_id)
-    .bind(project_id)
-    .bind(key)
-    .bind(route)
-    .bind(body_hash)
+    .bind(request.org_id)
+    .bind(request.project_id)
+    .bind(request.key)
+    .bind(request.route)
+    .bind(request.body_hash)
     .bind(status as i32)
     .bind(body)
     .execute(&mut **tx)

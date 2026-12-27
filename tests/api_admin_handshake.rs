@@ -8,9 +8,9 @@
 //! render the login screen against a freshly-booted cluster
 //! before any tenants exist.
 
-use anyhow::Result;
 use poem::test::TestClient;
 use poem::EndpointExt;
+use testlib::Result;
 
 fn build_app(admin_ui: knievel::config::AdminUiConfig) -> impl poem::Endpoint {
     let state = knievel::state::AppState::new().with_admin_ui(admin_ui);

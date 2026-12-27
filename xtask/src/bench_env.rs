@@ -15,12 +15,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
 
-use anyhow::Result;
+use crate::error::XtaskError;
 use serde_json::{json, Value};
 
-pub fn run() -> Result<()> {
+pub fn run() -> Result<(), XtaskError> {
     let v = collect();
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    let json = serde_json::to_string_pretty(&v)
+        .map_err(|e| XtaskError::step("serialize the environment", e))?;
+    println!("{json}");
     Ok(())
 }
 

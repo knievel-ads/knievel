@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use crate::error::XtaskError;
 
 const API_SELECTOR: &str = "binary(/^api_/)";
 const INTEGRATION_SELECTOR: &str = "binary(/^integration_/)";
@@ -40,19 +40,19 @@ struct Target {
     ignored: usize,
 }
 
-pub fn run() -> Result<()> {
+pub fn run() -> Result<(), XtaskError> {
     let root = Path::new(".");
     let files = test_files(&root.join("tests"))?;
     let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))
-        .context("reading .github/workflows/ci.yml")?;
+        .map_err(|e| XtaskError::step("reading .github/workflows/ci.yml", e))?;
     let nightly = fs::read_to_string(root.join(".github/workflows/nightly.yml"))
-        .context("reading .github/workflows/nightly.yml")?;
+        .map_err(|e| XtaskError::step("reading .github/workflows/nightly.yml", e))?;
     let targets = validate_shape(&files, &ci, &nightly)?;
 
     let acceptance = targets
         .iter()
         .find(|target| target.class == Class::Acceptance)
-        .context("tests/acceptance.rs is required")?;
+        .ok_or_else(|| XtaskError::Check("tests/acceptance.rs is required".into()))?;
     println!(
         "xtask test-shape: {} classified targets; acceptance has {} active / {} ignored tests; {} chaos targets are explicitly deferred",
         targets.len(),
@@ -66,11 +66,12 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-fn test_files(tests_dir: &Path) -> Result<Vec<(String, String)>> {
+fn test_files(tests_dir: &Path) -> Result<Vec<(String, String)>, XtaskError> {
     let mut paths: Vec<PathBuf> = fs::read_dir(tests_dir)
-        .with_context(|| format!("reading {}", tests_dir.display()))?
+        .map_err(|e| XtaskError::step(format!("reading {}", tests_dir.display()), e))?
         .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<std::io::Result<_>>()?;
+        .collect::<std::io::Result<_>>()
+        .map_err(|e| XtaskError::step(format!("reading {}", tests_dir.display()), e))?;
     paths.sort();
 
     paths
@@ -80,10 +81,12 @@ fn test_files(tests_dir: &Path) -> Result<Vec<(String, String)>> {
             let name = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
-                .with_context(|| format!("non-UTF-8 test target path {}", path.display()))?
+                .ok_or_else(|| {
+                    XtaskError::Check(format!("non-UTF-8 test target path {}", path.display()))
+                })?
                 .to_owned();
-            let source =
-                fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            let source = fs::read_to_string(&path)
+                .map_err(|e| XtaskError::step(format!("reading {}", path.display()), e))?;
             Ok((name, source))
         })
         .collect()
@@ -93,14 +96,18 @@ fn validate_shape(
     files: &[(String, String)],
     ci_workflow: &str,
     nightly_workflow: &str,
-) -> Result<Vec<Target>> {
+) -> Result<Vec<Target>, XtaskError> {
     let ci_code = workflow_code(ci_workflow);
     let nightly_code = workflow_code(nightly_workflow);
     if nightly_code.contains("chaos_") || nightly_code.contains("--run-ignored") {
-        bail!("nightly.yml must not claim or execute deferred chaos coverage");
+        return Err(XtaskError::Check(
+            "nightly.yml must not claim or execute deferred chaos coverage".to_string(),
+        ));
     }
     if ci_code.contains("chaos_") {
-        bail!("ci.yml must not execute deferred chaos skeletons");
+        return Err(XtaskError::Check(
+            "ci.yml must not execute deferred chaos skeletons".to_string(),
+        ));
     }
 
     let mut targets = Vec::with_capacity(files.len());
@@ -108,22 +115,28 @@ fn validate_shape(
         let class = classify(name)?;
         if let Some(selector) = class.selector() {
             if !ci_code.contains(selector) {
-                bail!("test target `{name}` has no matching `{selector}` selector in ci.yml");
+                return Err(XtaskError::Check(format!(
+                    "test target `{name}` has no matching `{selector}` selector in ci.yml"
+                )));
             }
         }
 
-        let syntax = syn::parse_file(source)
-            .with_context(|| format!("parsing tests/{name}.rs while validating test shape"))?;
+        let syntax = syn::parse_file(source).map_err(|e| {
+            XtaskError::step(
+                format!("parsing tests/{name}.rs while validating test shape"),
+                e,
+            )
+        })?;
         let (tests, ignored) = count_tests(&syntax.items);
         if class == Class::DeferredChaos {
             if tests == 0 {
-                bail!("deferred chaos target `{name}` must contain at least one test skeleton");
+                return Err(XtaskError::Check(format!(
+                    "deferred chaos target `{name}` must contain at least one test skeleton"
+                )));
             }
             if ignored != tests {
-                bail!(
-                    "deferred chaos target `{name}` has {} active test(s); every scenario must remain #[ignore] until a real harness is wired",
-                    tests - ignored
-                );
+                return Err(XtaskError::Check(format!("deferred chaos target `{name}` has {} active test(s); every scenario must remain #[ignore] until a real harness is wired",
+                    tests - ignored)));
             }
         }
         targets.push(Target {
@@ -136,13 +149,15 @@ fn validate_shape(
 
     for required in [Class::Api, Class::Integration, Class::Acceptance] {
         if !targets.iter().any(|target| target.class == required) {
-            bail!("no active {required:?} target found under tests/");
+            return Err(XtaskError::Check(format!(
+                "no active {required:?} target found under tests/"
+            )));
         }
     }
     // Read the field in production code as well as tests; target names are
     // useful context in debugger output and should never silently be empty.
     if targets.iter().any(|target| target.name.is_empty()) {
-        bail!("empty test target name");
+        return Err(XtaskError::Check("empty test target name".to_string()));
     }
     Ok(targets)
 }
@@ -155,7 +170,7 @@ fn workflow_code(workflow: &str) -> String {
         .join("\n")
 }
 
-fn classify(name: &str) -> Result<Class> {
+fn classify(name: &str) -> Result<Class, XtaskError> {
     if name == "acceptance" {
         Ok(Class::Acceptance)
     } else if name.starts_with("api_") {
@@ -165,9 +180,7 @@ fn classify(name: &str) -> Result<Class> {
     } else if name.starts_with("chaos_") {
         Ok(Class::DeferredChaos)
     } else {
-        bail!(
-            "unknown top-level test target `{name}`; use api_*, integration_*, acceptance.rs, or an explicitly deferred chaos_* skeleton"
-        )
+        Err(XtaskError::Check(format!("unknown top-level test target `{name}`; use api_*, integration_*, acceptance.rs, or an explicitly deferred chaos_* skeleton")))
     }
 }
 
@@ -175,21 +188,19 @@ fn count_tests(items: &[syn::Item]) -> (usize, usize) {
     let mut tests = 0;
     let mut ignored = 0;
     for item in items {
-        match item {
-            syn::Item::Fn(function) if has_attr(&function.attrs, "test") => {
+        if let syn::Item::Fn(function) = item {
+            if has_attr(&function.attrs, "test") {
                 tests += 1;
-                if has_attr(&function.attrs, "ignore") {
-                    ignored += 1;
-                }
+                ignored += usize::from(has_attr(&function.attrs, "ignore"));
             }
-            syn::Item::Mod(module) => {
-                if let Some((_, nested)) = &module.content {
-                    let (nested_tests, nested_ignored) = count_tests(nested);
-                    tests += nested_tests;
-                    ignored += nested_ignored;
-                }
-            }
-            _ => {}
+        } else if let syn::Item::Mod(syn::ItemMod {
+            content: Some((_, nested)),
+            ..
+        }) = item
+        {
+            let (nested_tests, nested_ignored) = count_tests(nested);
+            tests += nested_tests;
+            ignored += nested_ignored;
         }
     }
     (tests, ignored)

@@ -12,11 +12,34 @@
 //! Postgres service container is destroyed at job end so leakage
 //! is bounded by the job lifetime.
 
-use anyhow::{anyhow, Context, Result};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, thiserror::Error)]
+pub enum FixtureError {
+    #[error("DATABASE_URL must point at a Postgres cluster admin connection")]
+    DatabaseUrl(#[source] env::VarError),
+    #[error("malformed DATABASE_URL: no path slash")]
+    UrlWithoutPath,
+    #[error("{operation}")]
+    Query {
+        operation: String,
+        source: sqlx::Error,
+    },
+    #[error("applying migrations")]
+    Migrate(#[source] sqlx::migrate::MigrateError),
+}
+
+impl FixtureError {
+    fn during(operation: impl Into<String>, source: sqlx::Error) -> Self {
+        Self::Query {
+            operation: operation.into(),
+            source,
+        }
+    }
+}
 
 pub struct EphemeralDb {
     pub pool: PgPool,
@@ -30,15 +53,14 @@ pub struct EphemeralDb {
 /// with `CREATE DATABASE` privileges. The connection string's
 /// database name is replaced with a unique throwaway name; the
 /// rest (host, port, user, password, query string) is preserved.
-pub async fn ephemeral() -> Result<EphemeralDb> {
-    let admin_url = env::var("DATABASE_URL")
-        .context("DATABASE_URL must point at a Postgres cluster admin connection")?;
+pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
+    let admin_url = env::var("DATABASE_URL").map_err(FixtureError::DatabaseUrl)?;
 
     let admin = PgPoolOptions::new()
         .max_connections(1)
         .connect(&admin_url)
         .await
-        .context("connecting to admin DB")?;
+        .map_err(|e| FixtureError::during("connecting to admin DB", e))?;
 
     // The Postgres docker image creates `POSTGRES_USER` as a
     // SUPERUSER, and Postgres superusers bypass RLS unconditionally
@@ -57,16 +79,19 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
     // already false. The lock releases automatically when the
     // wrapping transaction commits.
     {
-        let mut tx = admin.begin().await.context("opening role-downgrade tx")?;
+        let mut tx = admin
+            .begin()
+            .await
+            .map_err(|e| FixtureError::during("opening role-downgrade tx", e))?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('knievel_testlib_role_setup')::bigint)")
             .execute(&mut *tx)
             .await
-            .context("acquiring role-setup advisory lock")?;
+            .map_err(|e| FixtureError::during("acquiring role-setup advisory lock", e))?;
         let is_super: bool =
             sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
                 .fetch_one(&mut *tx)
                 .await
-                .context("checking admin role attributes")?;
+                .map_err(|e| FixtureError::during("checking admin role attributes", e))?;
         if is_super {
             // Provision the BYPASSRLS background-loader role while we're
             // still superuser — only a superuser can grant BYPASSRLS.
@@ -80,11 +105,11 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
             )
             .execute(&mut *tx)
             .await
-            .context("creating knievel_loader role")?;
+            .map_err(|e| FixtureError::during("creating knievel_loader role", e))?;
             sqlx::query("GRANT knievel_loader TO current_user")
                 .execute(&mut *tx)
                 .await
-                .context("granting knievel_loader to app role")?;
+                .map_err(|e| FixtureError::during("granting knievel_loader to app role", e))?;
             // Wrap the ALTER in a savepoint so a failure (some
             // managed Postgres tiers refuse self-alter even from
             // a SUPERUSER; observed once on a CI Postgres 16 run)
@@ -103,7 +128,7 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
             let role_name: String = sqlx::query_scalar("SELECT current_user::text")
                 .fetch_one(&mut *tx)
                 .await
-                .context("reading current_user for role name")?;
+                .map_err(|e| FixtureError::during("reading current_user for role name", e))?;
             // Quote-escape to handle role names with special
             // chars / case-sensitivity. Use double-quote escaping
             // — Postgres identifier rules.
@@ -112,26 +137,32 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
             sqlx::query("SAVEPOINT role_downgrade")
                 .execute(&mut *tx)
                 .await
-                .context("opening role-downgrade savepoint")?;
+                .map_err(|e| FixtureError::during("opening role-downgrade savepoint", e))?;
             let altered = sqlx::query(&alter_sql).execute(&mut *tx).await;
             match altered {
                 Ok(_) => {
                     sqlx::query("RELEASE SAVEPOINT role_downgrade")
                         .execute(&mut *tx)
                         .await
-                        .context("releasing role-downgrade savepoint")?;
+                        .map_err(|e| {
+                            FixtureError::during("releasing role-downgrade savepoint", e)
+                        })?;
                 }
                 Err(e) => {
                     sqlx::query("ROLLBACK TO SAVEPOINT role_downgrade")
                         .execute(&mut *tx)
                         .await
-                        .context("rolling back role-downgrade savepoint")?;
+                        .map_err(|e| {
+                            FixtureError::during("rolling back role-downgrade savepoint", e)
+                        })?;
                     let still: bool = sqlx::query_scalar(
                         "SELECT rolsuper FROM pg_roles WHERE rolname = current_user",
                     )
                     .fetch_one(&mut *tx)
                     .await
-                    .context("re-checking role state after ALTER failed")?;
+                    .map_err(|e| {
+                        FixtureError::during("re-checking role state after ALTER failed", e)
+                    })?;
                     if still {
                         // Diagnostic dump — Postgres is rejecting
                         // self-alter despite rolsuper=true. Most
@@ -150,12 +181,15 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
                             .fetch_one(&mut *tx)
                             .await
                             .unwrap_or_default();
-                        return Err(e).context(format!(
-                            "downgrading admin role from SUPERUSER \
+                        return Err(FixtureError::during(
+                            format!(
+                                "downgrading admin role from SUPERUSER \
                              (current_user={}, session_user={}, \
                              rolsuper={}, rolinherit={}, rolcreaterole={}, rolcreatedb={}, \
                              is_superuser_guc={}, pg_version={:?})",
-                            diag.0, diag.1, diag.2, diag.3, diag.4, diag.5, diag.6, diag.7
+                                diag.0, diag.1, diag.2, diag.3, diag.4, diag.5, diag.6, diag.7
+                            ),
+                            e,
                         ));
                     }
                     // Else: the role is NOSUPERUSER (somehow
@@ -166,7 +200,9 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
                 }
             }
         }
-        tx.commit().await.context("committing role-downgrade tx")?;
+        tx.commit()
+            .await
+            .map_err(|e| FixtureError::during("committing role-downgrade tx", e))?;
     }
 
     // uuid v4 simple = 32 hex chars; truncate to 16 to keep the DB
@@ -177,7 +213,7 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
     sqlx::query(&format!("CREATE DATABASE \"{name}\""))
         .execute(&admin)
         .await
-        .with_context(|| format!("creating test database {name}"))?;
+        .map_err(|e| FixtureError::during(format!("creating test database {name}"), e))?;
     drop(admin);
 
     let url = replace_dbname_in_url(&admin_url, &name)?;
@@ -199,7 +235,7 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
         })
         .connect(&url)
         .await
-        .context("connecting to ephemeral DB")?;
+        .map_err(|e| FixtureError::during("connecting to ephemeral DB", e))?;
 
     // Operator-equivalent provisioning. In production these are
     // run once by a cluster admin per `MIGRATION_RX.md`; tests
@@ -207,16 +243,16 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
     sqlx::query("CREATE SCHEMA IF NOT EXISTS knievel")
         .execute(&pool)
         .await
-        .context("creating knievel schema")?;
+        .map_err(|e| FixtureError::during("creating knievel schema", e))?;
     sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto")
         .execute(&pool)
         .await
-        .context("creating pgcrypto extension")?;
+        .map_err(|e| FixtureError::during("creating pgcrypto extension", e))?;
 
     let migrator = sqlx::migrate::Migrator::new(migrations_dir())
         .await
-        .context("loading migrations")?;
-    migrator.run(&pool).await.context("applying migrations")?;
+        .map_err(FixtureError::Migrate)?;
+    migrator.run(&pool).await.map_err(FixtureError::Migrate)?;
 
     // Grant the BYPASSRLS loader role SELECT on this DB's tables and
     // sequences (`config_version` is a sequence). The app role owns them
@@ -243,7 +279,7 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
     )
     .execute(&pool)
     .await
-    .context("granting loader role privileges")?;
+    .map_err(|e| FixtureError::during("granting loader role privileges", e))?;
 
     Ok(EphemeralDb { pool, url, name })
 }
@@ -258,14 +294,15 @@ pub async fn ephemeral() -> Result<EphemeralDb> {
 /// `DROP DATABASE` with "is being accessed by other users".
 /// We pre-empt that by terminating every backend on the
 /// ephemeral database before issuing the drop.
-pub async fn ephemeral_drop(db: EphemeralDb) -> Result<()> {
-    let admin_url = env::var("DATABASE_URL")?;
+pub async fn ephemeral_drop(db: EphemeralDb) -> Result<(), FixtureError> {
+    let admin_url = env::var("DATABASE_URL").map_err(FixtureError::DatabaseUrl)?;
     let pool = db.pool;
     pool.close().await;
     let admin = PgPoolOptions::new()
         .max_connections(1)
         .connect(&admin_url)
-        .await?;
+        .await
+        .map_err(|e| FixtureError::during("connecting to admin DB", e))?;
     sqlx::query(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
          WHERE datname = $1 AND pid <> pg_backend_pid() \
@@ -274,11 +311,11 @@ pub async fn ephemeral_drop(db: EphemeralDb) -> Result<()> {
     .bind(&db.name)
     .execute(&admin)
     .await
-    .context("terminating lingering backends on ephemeral DB")?;
+    .map_err(|e| FixtureError::during("terminating lingering backends on ephemeral DB", e))?;
     sqlx::query(&format!("DROP DATABASE IF EXISTS \"{}\"", db.name))
         .execute(&admin)
         .await
-        .context("dropping ephemeral DB")?;
+        .map_err(|e| FixtureError::during("dropping ephemeral DB", e))?;
     Ok(())
 }
 
@@ -286,21 +323,16 @@ pub async fn ephemeral_drop(db: EphemeralDb) -> Result<()> {
 /// is at `testlib/`, the migrations at `migrations/` of the repo
 /// root.
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("testlib has a parent dir (the repo root)")
-        .join("migrations")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../migrations")
 }
 
-fn replace_dbname_in_url(url: &str, new_dbname: &str) -> Result<String> {
+fn replace_dbname_in_url(url: &str, new_dbname: &str) -> Result<String, FixtureError> {
     // postgres://user:pass@host:port/dbname?query#frag
     let (base, tail) = match url.find('?') {
         Some(i) => (&url[..i], &url[i..]),
         None => (url, ""),
     };
-    let last_slash = base
-        .rfind('/')
-        .ok_or_else(|| anyhow!("malformed DATABASE_URL: no path slash"))?;
+    let last_slash = base.rfind('/').ok_or(FixtureError::UrlWithoutPath)?;
     Ok(format!("{}{}{}", &base[..last_slash + 1], new_dbname, tail))
 }
 

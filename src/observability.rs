@@ -8,20 +8,31 @@
 //!
 //! Spec ref: `REQUIREMENTS.md` § 10.2, § 10.3, § 10.4.
 
-use anyhow::{anyhow, Result};
 use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::util::{SubscriberInitExt, TryInitError};
 use tracing_subscriber::{fmt, EnvFilter};
 
 use crate::config::Config;
 
-pub fn init(cfg: &Config) -> Result<()> {
-    let filter = EnvFilter::try_new(&cfg.logging.level).map_err(|e| {
-        anyhow!(
-            "logging.level '{}' is not a valid EnvFilter directive: {e}",
-            cfg.logging.level
-        )
-    })?;
+#[derive(Debug, thiserror::Error)]
+pub enum ObservabilityError {
+    #[error("logging.level '{level}' is not a valid EnvFilter directive")]
+    Filter {
+        level: String,
+        source: tracing_subscriber::filter::ParseError,
+    },
+    #[error("tracing init failed")]
+    Init(#[source] TryInitError),
+    #[error("unsupported logging.format: '{0}' (expected json | compact | text)")]
+    UnsupportedFormat(String),
+}
+
+pub fn init(cfg: &Config) -> Result<(), ObservabilityError> {
+    let filter =
+        EnvFilter::try_new(&cfg.logging.level).map_err(|source| ObservabilityError::Filter {
+            level: cfg.logging.level.clone(),
+            source,
+        })?;
 
     match cfg.logging.format.as_str() {
         "json" => {
@@ -34,7 +45,7 @@ pub fn init(cfg: &Config) -> Result<()> {
                 .with(filter)
                 .with(layer)
                 .try_init()
-                .map_err(|e| anyhow!("tracing init failed: {e}"))?;
+                .map_err(ObservabilityError::Init)?;
         }
         "compact" | "text" => {
             let layer = fmt::layer().compact();
@@ -42,13 +53,9 @@ pub fn init(cfg: &Config) -> Result<()> {
                 .with(filter)
                 .with(layer)
                 .try_init()
-                .map_err(|e| anyhow!("tracing init failed: {e}"))?;
+                .map_err(ObservabilityError::Init)?;
         }
-        other => {
-            return Err(anyhow!(
-                "unsupported logging.format: '{other}' (expected json | compact | text)"
-            ))
-        }
+        other => return Err(ObservabilityError::UnsupportedFormat(other.to_string())),
     }
 
     if cfg.tracing.otel.enabled {
@@ -86,7 +93,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.logging.format = "yaml".into();
         let err = init(&cfg).unwrap_err();
-        assert!(format!("{err:#}").contains("unsupported logging.format"));
+        assert!(matches!(err, ObservabilityError::UnsupportedFormat(format) if format == "yaml"));
     }
 
     #[test]
@@ -96,10 +103,7 @@ mod tests {
         // a valid level — EnvFilter::try_new returns Err.
         cfg.logging.level = "knievel=POTATO".into();
         let err = init(&cfg).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("EnvFilter directive"),
-            "{err:#}"
-        );
+        assert!(matches!(err, ObservabilityError::Filter { .. }), "{err}");
     }
 
     // We can't unit-test successful init without owning the global

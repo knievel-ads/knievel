@@ -11,7 +11,7 @@
 //! exists and Phase 3 starts adding endpoints, every new
 //! `/v1/projects/{p}/...` operation must be registered before merge.
 
-use anyhow::{anyhow, Context, Result};
+use crate::error::XtaskError;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
@@ -32,11 +32,14 @@ struct Entry {
     method: String,
     /// Test name documented in the entry — diagnostic value only;
     /// the gate doesn't run it. Tests run via `cargo nextest`.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "names the covering test for whoever reads the manifest"
+    )]
     test: String,
 }
 
-pub fn run() -> Result<()> {
+pub fn run() -> Result<(), XtaskError> {
     let spec_path = Path::new(SPEC_PATH);
     if !spec_path.exists() {
         println!(
@@ -46,16 +49,17 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
-    let raw = fs::read_to_string(spec_path).with_context(|| format!("reading {SPEC_PATH}"))?;
-    let spec: serde_yaml::Value =
-        serde_yaml::from_str(&raw).with_context(|| format!("parsing {SPEC_PATH} as YAML"))?;
+    let raw = fs::read_to_string(spec_path)
+        .map_err(|e| XtaskError::step(format!("reading {SPEC_PATH}"), e))?;
+    let spec: serde_yaml::Value = serde_yaml::from_str(&raw)
+        .map_err(|e| XtaskError::step(format!("parsing {SPEC_PATH} as YAML"), e))?;
 
     let project_scoped = collect_project_scoped_endpoints(&spec);
 
     let manifest: Manifest = if Path::new(MANIFEST_PATH).exists() {
         let raw = fs::read_to_string(MANIFEST_PATH)
-            .with_context(|| format!("reading {MANIFEST_PATH}"))?;
-        toml::from_str(&raw).with_context(|| format!("parsing {MANIFEST_PATH}"))?
+            .map_err(|e| XtaskError::step(format!("reading {MANIFEST_PATH}"), e))?;
+        toml::from_str(&raw).map_err(|e| XtaskError::step(format!("parsing {MANIFEST_PATH}"), e))?
     } else {
         Manifest::default()
     };
@@ -88,10 +92,10 @@ pub fn run() -> Result<()> {
             "\nAdd entries to {MANIFEST_PATH} per TESTING.md § 6.5; \
              every /v1/projects/{{p}}/... endpoint needs a paired test."
         );
-        Err(anyhow!(
+        Err(XtaskError::Check(format!(
             "{} unregistered project-scoped endpoint(s)",
             missing.len()
-        ))
+        )))
     }
 }
 

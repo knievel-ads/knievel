@@ -11,8 +11,6 @@
 // Module-level dead-code allow: parts of this module are populated
 // in 3.2 but only consumed once 3.3 wires them through the
 // extractor. Drop the attribute once consumers land.
-#![allow(dead_code)]
-
 pub mod jwt;
 pub mod opaque;
 pub mod principal;

@@ -13,11 +13,26 @@
 //!   - `AUTH.md` "Opaque Tokens"
 //!   - `TESTING.md` § 4.1 (`auth::opaque::*` unit tests)
 
-use anyhow::{anyhow, bail, Result};
 use argon2::password_hash::{
     rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
 };
 use argon2::Argon2;
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpaqueError {
+    #[error("opaque token missing kvl_ prefix")]
+    MissingPrefix,
+    #[error("opaque token must be kvl_<env>_<scope>_<id>_<secret> with non-empty segments")]
+    MissingSegment,
+    #[error("opaque token scope must be 'org' or 'project', got '{0}'")]
+    UnknownScope(String),
+    #[error("argon2 hash failed: {0}")]
+    Hash(argon2::password_hash::Error),
+    #[error("invalid argon2 hash: {0}")]
+    InvalidHash(argon2::password_hash::Error),
+    #[error("opaque secret mismatch: {0}")]
+    Mismatch(argon2::password_hash::Error),
+}
 
 const PREFIX: &str = "kvl_";
 pub const ID_DB_PREFIX: &str = "tok_";
@@ -48,10 +63,10 @@ impl ParsedOpaque<'_> {
 /// problem — wrong prefix, wrong segment count, empty segment,
 /// invalid scope. Does not touch the DB; verification (argon2id) is
 /// a separate step.
-pub fn parse(token: &str) -> Result<ParsedOpaque<'_>> {
+pub fn parse(token: &str) -> Result<ParsedOpaque<'_>, OpaqueError> {
     let rest = token
         .strip_prefix(PREFIX)
-        .ok_or_else(|| anyhow!("opaque token missing kvl_ prefix"))?;
+        .ok_or(OpaqueError::MissingPrefix)?;
 
     // splitn(4, '_') keeps any underscores inside the secret as
     // part of the secret segment — the spec lets the random tail be
@@ -63,10 +78,10 @@ pub fn parse(token: &str) -> Result<ParsedOpaque<'_>> {
     let secret = parts.next().unwrap_or("");
 
     if env.is_empty() || scope.is_empty() || id_short.is_empty() || secret.is_empty() {
-        bail!("opaque token must be kvl_<env>_<scope>_<id>_<secret> with non-empty segments");
+        return Err(OpaqueError::MissingSegment);
     }
     if scope != "org" && scope != "project" {
-        bail!("opaque token scope must be 'org' or 'project', got '{scope}'");
+        return Err(OpaqueError::UnknownScope(scope.to_string()));
     }
     Ok(ParsedOpaque {
         env,
@@ -79,23 +94,23 @@ pub fn parse(token: &str) -> Result<ParsedOpaque<'_>> {
 /// Compute an argon2id PHC-string hash of `secret`. The returned
 /// string embeds the algorithm, parameters, salt, and digest — it
 /// is what gets stored in `api_tokens.secret_hash`.
-pub fn hash(secret: &str) -> Result<String> {
+pub fn hash(secret: &str) -> Result<String, OpaqueError> {
     let salt = SaltString::generate(&mut OsRng);
     let argon = Argon2::default();
     let phc = argon
         .hash_password(secret.as_bytes(), &salt)
-        .map_err(|e| anyhow!("argon2 hash failed: {e}"))?;
+        .map_err(OpaqueError::Hash)?;
     Ok(phc.to_string())
 }
 
 /// Constant-time verify a candidate secret against a stored
 /// argon2id PHC-string hash. `Err` for both "hash unparseable" and
 /// "secret didn't match" — handlers map either to a `401`.
-pub fn verify(secret: &str, encoded: &str) -> Result<()> {
-    let parsed = PasswordHash::new(encoded).map_err(|e| anyhow!("invalid argon2 hash: {e}"))?;
+pub fn verify(secret: &str, encoded: &str) -> Result<(), OpaqueError> {
+    let parsed = PasswordHash::new(encoded).map_err(OpaqueError::InvalidHash)?;
     Argon2::default()
         .verify_password(secret.as_bytes(), &parsed)
-        .map_err(|e| anyhow!("opaque secret mismatch: {e}"))
+        .map_err(OpaqueError::Mismatch)
 }
 
 #[cfg(test)]

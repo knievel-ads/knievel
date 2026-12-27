@@ -18,10 +18,10 @@
 //!
 //! Skipped when `DATABASE_URL` is not set.
 
-use anyhow::Result;
 use poem::test::TestClient;
 use poem::EndpointExt;
 use serde_json::json;
+use testlib::Result;
 
 struct F {
     db: testlib::db::EphemeralDb,

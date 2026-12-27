@@ -35,8 +35,12 @@ impl Role {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("unknown role: {0}")]
+pub struct UnknownRole(String);
+
 impl std::str::FromStr for Role {
-    type Err = anyhow::Error;
+    type Err = UnknownRole;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "reader" => Ok(Role::Reader),
@@ -44,7 +48,7 @@ impl std::str::FromStr for Role {
             "admin" => Ok(Role::Admin),
             "org-admin" => Ok(Role::OrgAdmin),
             "org-owner" => Ok(Role::OrgOwner),
-            other => Err(anyhow::anyhow!("unknown role: {other}")),
+            other => Err(UnknownRole(other.to_string())),
         }
     }
 }

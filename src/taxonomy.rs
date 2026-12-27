@@ -8,8 +8,6 @@
 //!
 //! Spec refs: `API.md` § 3.9.
 
-#![allow(clippy::large_enum_variant)]
-
 use poem::web::Data;
 use poem_openapi::{param::Path, payload::Json, ApiResponse, Object, OpenApi};
 

@@ -2,8 +2,6 @@
 // read in later phases (tracing setup in 2.2, DB connection in 2.5,
 // etc.). Allow the dead-code lint at module level until consumers
 // land; remove when config.rs is fully wired.
-#![allow(dead_code)]
-
 //! Layered configuration loader.
 //!
 //! Precedence (later wins):
@@ -23,10 +21,28 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
 use figment::providers::{Env, Format, Yaml};
 use figment::Figment;
 use serde::Deserialize;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("reading {path}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("config interpolation pattern")]
+    Pattern(#[source] regex::Error),
+    #[error(
+        "config interpolation: {} unresolved variable(s) without default: {}",
+        .0.len(),
+        .0.join(", ")
+    )]
+    Unresolved(Vec<String>),
+    #[error("loading knievel config")]
+    Load(#[source] Box<figment::Error>),
+}
 
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct Config {
@@ -492,38 +508,45 @@ fn default_oidc_scopes() -> Vec<String> {
 /// Load layered configuration. Resolves `${VAR}` interpolation in
 /// the YAML file before parse; unset vars without a default are a
 /// hard error.
-pub fn load() -> Result<Config> {
+pub fn load() -> Result<Config, ConfigError> {
     let path =
         std::env::var("KNIEVEL_CONFIG").unwrap_or_else(|_| "/etc/knievel/config.yaml".into());
 
     let mut figment = Figment::new();
 
     if Path::new(&path).exists() {
-        let raw = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
+        let raw = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read {
+            path: path.clone(),
+            source,
+        })?;
         let resolved = interpolate_env(&raw)?;
         figment = figment.merge(Yaml::string(&resolved));
     }
 
     figment = figment.merge(Env::prefixed("KNIEVEL_").split("__"));
 
-    figment.extract().context("loading knievel config")
+    figment
+        .extract()
+        .map_err(|e| ConfigError::Load(Box::new(e)))
 }
 
 /// Resolve `${VAR}` and `${VAR:default}` against the process
 /// environment. Multiple unset references are reported in one
 /// error so operators see the full picture in a single boot
 /// failure.
-pub(crate) fn interpolate_env(input: &str) -> Result<String> {
+pub(crate) fn interpolate_env(input: &str) -> Result<String, ConfigError> {
     use regex::Regex;
-    let re = Regex::new(r"\$\{([A-Z_][A-Z0-9_]*)(?::([^}]*))?\}").unwrap();
+    let re = Regex::new(r"\$\{([A-Z_][A-Z0-9_]*)(?::([^}]*))?\}").map_err(ConfigError::Pattern)?;
 
     let mut out = String::with_capacity(input.len());
     let mut errors: Vec<String> = Vec::new();
     let mut last = 0;
     for m in re.captures_iter(input) {
-        let mat = m.get(0).unwrap();
+        let (Some(mat), Some(var)) = (m.get(0), m.get(1)) else {
+            continue;
+        };
         out.push_str(&input[last..mat.start()]);
-        let var = m.get(1).unwrap().as_str();
+        let var = var.as_str();
         let default = m.get(2).map(|x| x.as_str());
         match std::env::var(var) {
             Ok(v) => out.push_str(&v),
@@ -537,11 +560,7 @@ pub(crate) fn interpolate_env(input: &str) -> Result<String> {
     out.push_str(&input[last..]);
 
     if !errors.is_empty() {
-        return Err(anyhow!(
-            "config interpolation: {} unresolved variable(s) without default: {}",
-            errors.len(),
-            errors.join(", ")
-        ));
+        return Err(ConfigError::Unresolved(errors));
     }
     Ok(out)
 }
@@ -583,14 +602,13 @@ mod tests {
     #[test]
     fn interpolate_unset_with_no_default_errors() {
         let err = interpolate_env("host: ${KNV_REQUIRED}").unwrap_err();
-        assert!(format!("{err:#}").contains("KNV_REQUIRED"));
+        assert!(matches!(err, ConfigError::Unresolved(names) if names == ["KNV_REQUIRED"]));
     }
 
     #[test]
     fn interpolate_collects_all_unset_in_one_error() {
         let err = interpolate_env("a: ${KNV_A}\nb: ${KNV_B}").unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("KNV_A") && msg.contains("KNV_B"));
+        assert!(matches!(err, ConfigError::Unresolved(names) if names == ["KNV_A", "KNV_B"]));
     }
 
     #[test]

@@ -30,14 +30,16 @@
 
 use std::fs;
 
-use anyhow::{anyhow, Context, Result};
+use crate::error::XtaskError;
 use serde_yaml::Value;
 
 const SPEC_PATH: &str = "openapi.yaml";
 
-pub fn run() -> Result<()> {
-    let raw = fs::read_to_string(SPEC_PATH).with_context(|| format!("reading {SPEC_PATH}"))?;
-    let spec: Value = serde_yaml::from_str(&raw)?;
+pub fn run() -> Result<(), XtaskError> {
+    let raw = fs::read_to_string(SPEC_PATH)
+        .map_err(|e| XtaskError::step(format!("reading {SPEC_PATH}"), e))?;
+    let spec: Value = serde_yaml::from_str(&raw)
+        .map_err(|e| XtaskError::step(format!("parsing {SPEC_PATH}"), e))?;
 
     let mut violations: Vec<String> = Vec::new();
     let mut props_checked = 0_usize;
@@ -114,10 +116,10 @@ pub fn run() -> Result<()> {
         for v in &violations {
             eprintln!("{v}");
         }
-        Err(anyhow!(
+        Err(XtaskError::Check(format!(
             "{} snake_case violation(s) — JSON wire format is snake_case across the spec",
             violations.len()
-        ))
+        )))
     }
 }
 

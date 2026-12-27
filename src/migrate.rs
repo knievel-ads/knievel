@@ -34,40 +34,46 @@
 //! existence check returns `false` on a fresh DB, so behaviour
 //! is unchanged for those environments.
 
-use anyhow::{Context, Result};
 use sqlx::migrate::Migrator;
 use sqlx::PgPool;
 
+use crate::error::DbError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum MigrateError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error("applying embedded migrations")]
+    Apply(#[source] sqlx::migrate::MigrateError),
+}
+
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
-pub async fn run(pool: &PgPool) -> Result<()> {
+pub async fn run(pool: &PgPool) -> Result<(), MigrateError> {
     let schema_exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'knievel')")
             .fetch_one(pool)
             .await
-            .context("checking knievel schema existence")?;
+            .map_err(|e| DbError::during("checking knievel schema existence", e))?;
     if !schema_exists {
         sqlx::query("CREATE SCHEMA knievel")
             .execute(pool)
             .await
-            .context("creating knievel schema")?;
+            .map_err(|e| DbError::during("creating knievel schema", e))?;
     }
 
     let pgcrypto_exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgcrypto')")
             .fetch_one(pool)
             .await
-            .context("checking pgcrypto extension existence")?;
+            .map_err(|e| DbError::during("checking pgcrypto extension existence", e))?;
     if !pgcrypto_exists {
         sqlx::query("CREATE EXTENSION pgcrypto")
             .execute(pool)
             .await
-            .context("creating pgcrypto extension")?;
+            .map_err(|e| DbError::during("creating pgcrypto extension", e))?;
     }
 
-    MIGRATOR
-        .run(pool)
-        .await
-        .context("applying embedded migrations")?;
+    MIGRATOR.run(pool).await.map_err(MigrateError::Apply)?;
     Ok(())
 }

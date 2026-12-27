@@ -1,20 +1,3 @@
-//! iai-callgrind bench for HMAC verify (Phase 5.9). Companion to
-//! the wall-clock `hmac_verify.rs` bench — same two cases, same
-//! fixtures, but reporting deterministic instruction counts.
-//!
-//! The verifier runs on every event-endpoint hit
-//! (`/e/i/{signed}` + `/e/c/{signed}`), so its per-request cost
-//! is multiplied across the highest-volume path in the system.
-//! Tracking instruction count over time makes signature-perf
-//! regressions unambiguous (a 10% wall-clock regression on a
-//! noisy runner is hard to call; a 10% instruction regression
-//! is a real change in the code).
-//!
-//! Run:
-//!
-//!     sudo apt-get install -y valgrind
-//!     cargo bench --bench iai_hmac
-
 use std::sync::OnceLock;
 
 use std::hint::black_box;

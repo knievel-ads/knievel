@@ -1,14 +1,3 @@
-//! API tests for the admin-UI static-files mount. Phase 7.11.
-//!
-//! The mount is gated on `cfg.admin_ui.static_dir`. Empty /
-//! unset → `/admin/*` returns 404 (headless API mode). Set →
-//! poem's `StaticFilesEndpoint` serves the bundle with
-//! `index.html` fallback for SPA history routing.
-//!
-//! `/admin/config.json` is registered as a specific `at()`
-//! before the static nest, so a `config.json` inside the
-//! bundle can't shadow it.
-
 use std::fs;
 use std::path::PathBuf;
 
@@ -70,9 +59,6 @@ async fn deep_path_falls_back_to_index_for_spa_routing() {
     };
     let cli = TestClient::new(build_app(cfg));
 
-    // The SPA's client-side router handles paths like
-    // `/admin/orgs/foo/projects/bar`; on a deep-link refresh
-    // the static endpoint must serve index.html, not 404.
     let resp = cli.get("/admin/orgs/foo/projects/bar").send().await;
     resp.assert_status_is_ok();
     let body = resp.0.into_body().into_string().await.expect("body string");
@@ -81,9 +67,6 @@ async fn deep_path_falls_back_to_index_for_spa_routing() {
 
 #[tokio::test]
 async fn config_json_is_not_shadowed_by_bundle_file() {
-    // Even when a `config.json` exists inside the bundle, the
-    // API's `/admin/config.json` handler wins because it's
-    // registered as a specific `at()` before the static nest.
     let dir = fixture_dir("shadow");
     fs::write(
         dir.join("config.json"),
@@ -113,9 +96,6 @@ async fn config_json_is_not_shadowed_by_bundle_file() {
 
 #[tokio::test]
 async fn unset_static_dir_keeps_config_json_working() {
-    // Headless API mode (no SPA bundle) must still answer
-    // /admin/config.json so a separately-deployed SPA could
-    // reach it from a different origin.
     let cli = TestClient::new(build_app(knievel::config::AdminUiConfig::default()));
     let resp = cli.get("/admin/config.json").send().await;
     resp.assert_status_is_ok();

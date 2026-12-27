@@ -1,16 +1,3 @@
-//! Creative Templates — `/v1/projects/{projectId}/creative-templates`.
-//!
-//! Phase 3.10. Cross-cutting risk #1: the `schema` field embeds an
-//! arbitrary JSON Schema document, so the handler stores it as
-//! `serde_json::Value`. poem-openapi treats `serde_json::Value` as
-//! a free-form JSON `Any` schema in the generated OpenAPI; the
-//! Phase 3.10 spike test
-//! `creative_template_json_schema_round_trips` confirms a typical
-//! schema body survives POST → GET intact.
-//!
-//! Spec refs: `API.md` § 3.6, `REQUIREMENTS.md` § 12 cross-cutting
-//! risk (1).
-
 use std::error::Error;
 
 use poem::web::Data;
@@ -84,10 +71,6 @@ const COLS: &str = r#"
             'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS updated_at
 "#;
 
-/// Validate `template` + `template_engine` per `API.md` § 3.6
-/// rules: when `template` is present, `template_engine` must be
-/// `"liquid"`, and the source must parse. Returns the canonical
-/// engine string on success, or an error envelope ready to ship.
 pub(crate) fn validate_template_pair(
     template: Option<&str>,
     template_engine: Option<&str>,
@@ -107,9 +90,6 @@ pub(crate) fn validate_template_pair(
             "only template_engine='liquid' is supported in v0",
         )),
         (Some(src), Some(eng)) => {
-            // Parse-on-write so a bad source can't sneak through to
-            // decision time. We don't render here — that happens
-            // per-decision, post-snapshot.
             let parsed = rendering::parser()
                 .and_then(|parser| parser.parse(src).map_err(RenderError::Parse));
             if let Err(e) = parsed {
@@ -244,12 +224,6 @@ impl CreativeTemplatesApi {
             },
             Err(e) => {
                 let kind = crate::sql::classify_pg_error(&e);
-                // creative_templates has two unique keys —
-                // (project_id, external_id) and (project_id, name).
-                // The 409 surface treats both as `external_id_conflict`
-                // for v0; `is_unique_violation()` catches both.
-                // Caller-side disambiguation can come later via the
-                // constraint-name suffix.
                 if kind.is_unique_violation() {
                     CreateResp::Conflict(Json(err(
                         "external_id_conflict",
@@ -386,12 +360,8 @@ impl CreativeTemplatesApi {
             Ok(t) => t,
             Err(e) => return forbid(UpdateResp::Forbidden, e),
         };
-        // Validate the (template, template_engine) pair when
-        // either is provided. PATCH semantics: omitted fields keep
-        // existing values; explicitly setting `template = null`
-        // (with `template_engine = null`) clears the renderer.
         let engine_to_set = match (req.template.as_deref(), req.template_engine.as_deref()) {
-            (None, None) => None, // no change
+            (None, None) => None,
             _ => match validate_template_pair(
                 req.template.as_deref(),
                 req.template_engine.as_deref(),
@@ -401,9 +371,6 @@ impl CreativeTemplatesApi {
             },
         };
         let template_changed = req.template.is_some() || req.template_engine.is_some();
-        // `bump` triggers when `schema` OR `template` content
-        // changes — both affect what `templated`/`native`
-        // creatives observe at decision time.
         let bump = req.schema.is_some() || template_changed;
         let sql = format!(
             "UPDATE knievel.creative_templates

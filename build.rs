@@ -1,9 +1,3 @@
-//! Build script.
-//!
-//! Captures the git SHA and build timestamp into compile-time env
-//! vars so `/version` (Phase 2.6) can return them. Avoids the
-//! vergen dep — a couple of git/date shell-outs are enough.
-
 use std::process::Command;
 
 fn main() {

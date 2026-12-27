@@ -1,27 +1,3 @@
-//! `knievel-cli seed-demo` — populates a fresh knievel install
-//! with a sample org, project, advertiser, campaign, flight, ad,
-//! creative, site, and zone, plus an org-admin token a contributor
-//! can use to issue meaningful decisions immediately.
-//!
-//! Phase 4.2. Refs: `REQUIREMENTS.md` § 8 item 4 ("seed-demo —
-//! populates a fresh knievel install with a sample org, project,
-//! advertisers, flights, ads, and creatives"); `AUTH.md` "Local
-//! Development" — opaque-token-only bootstrap; `MIGRATION_RX.md`
-//! "Local Development for RX Engineers."
-//!
-//! Bootstrap path is **DB-direct** (not HTTP). Auth's chicken-and-
-//! egg means there's no token in existence on a clean install, so
-//! the first token has to be inserted directly. The compose
-//! `knievel-seed` sidecar runs this against the same Postgres the
-//! server is using; readyz polling lives at the compose layer
-//! (Phase 4.1).
-//!
-//! Every step is **idempotent** — re-running `seed-demo` against a
-//! cluster that already has the demo data finds and reuses every
-//! row by `external_id` rather than failing on a unique-constraint
-//! collision. The token is rewritten on each run when
-//! `--write-token-to` is set.
-
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -52,23 +28,14 @@ pub enum SeedError {
     },
 }
 
-/// Inputs to `seed-demo`. The CLI populates this from clap; the
-/// integration test populates it directly.
 pub struct SeedDemoArgs {
     pub database_url: String,
     pub org_external_id: String,
     pub project_external_id: String,
-    /// Pre-supplied token in `kvl_<env>_org_<id>_<secret>` form.
-    /// When `None`, a random one is generated.
     pub token: Option<String>,
-    /// Path to write the plaintext token to. The file is
-    /// created with mode 0600 on Unix. The directory must already
-    /// exist (we don't `mkdir -p` to avoid surprising side effects).
     pub write_token_to: Option<PathBuf>,
 }
 
-/// Output of `seed-demo` — the IDs of every seeded row, plus the
-/// plaintext bearer.
 pub struct SeedDemoOutput {
     pub org_id: String,
     pub project_id: String,
@@ -90,17 +57,8 @@ pub async fn run(args: SeedDemoArgs) -> Result<SeedDemoOutput, SeedError> {
     let (org_id, _) = upsert_org(&pool, &args.org_external_id, "Demo Org").await?;
     let (project_id, project_was_new) =
         upsert_project(&pool, &org_id, &args.project_external_id).await?;
-    // Seed taxonomy when the project is new OR when an earlier
-    // interrupted run left it without taxonomy. `upsert_project` commits
-    // the project row in its own transaction, separate from this one, so
-    // a crash between the two — e.g. racing the server's `auto_migrate`
-    // on a fresh DB, where `seed_default_taxonomy` hits "relation
-    // knievel.channels does not exist" after the project row is already
-    // committed — orphans a project with no taxonomy. The bare
-    // `project_was_new` guard would then skip re-seeding on every retry
-    // and `lookup_default_taxonomy` fails forever (knievel-ads/knievel#31).
-    // `seed_default_taxonomy` commits all-or-nothing, so "absent" never
-    // means "partial" — re-seeding is safe and self-healing.
+    // `upsert_project` commits on its own, so a crash before this point leaves a project without
+    // taxonomy that `project_was_new` alone would never repair.
     if project_was_new || !taxonomy_seeded(&pool, &org_id, &project_id).await? {
         let mut tx = db::begin_bound(&pool, &org_id, Some(&project_id)).await?;
         taxonomy::seed_default_taxonomy(&mut tx, &org_id, &project_id)
@@ -164,21 +122,8 @@ pub(crate) async fn connect(url: &str) -> Result<PgPool, SeedError> {
         .map_err(|e| DbError::during("connecting to Postgres", e).into())
 }
 
-/// Upsert an org by deterministically deriving its `id` from
-/// `external_id`. Direct `SELECT … WHERE external_id = …` on
-/// `organizations` is RLS-blocked when no `knievel.org_id` is bound
-/// (chicken-and-egg: we don't know the id yet); going through
-/// `INSERT … ON CONFLICT (id) DO UPDATE` with the bound id sidesteps
-/// the lookup entirely. The 48-bit derived id has astronomically
-/// low collision probability for v0 fixture use.
-///
-/// `display_name` is stored in `organizations.name` on first insert;
-/// re-runs preserve whatever name is already on the row (we don't
-/// clobber operator-edited names with a fixture default).
-///
-/// Returns `(org_id, was_new)`. `was_new` is `true` exactly when
-/// this call inserted a fresh row (Postgres's `xmax = 0` test on
-/// the returning row).
+// RLS hides `organizations` until `knievel.org_id` is bound, so the id is derived from
+// `external_id` instead of looked up.
 pub(crate) async fn upsert_org(
     pool: &PgPool,
     external_id: &str,
@@ -203,10 +148,6 @@ pub(crate) async fn upsert_org(
     Ok((id, was_new))
 }
 
-/// Upsert the demo project. The `(org_id, external_id)` lookup is
-/// RLS-bound on `knievel.org_id` (we know it by now), so a SELECT
-/// finds the existing row when present. Falls back to insert with
-/// a derived id when missing.
 async fn upsert_project(
     pool: &PgPool,
     org_id: &str,
@@ -254,9 +195,6 @@ fn derive_project_id(org_id: &str, external_id: &str) -> String {
     format!("pj_{}", &hex::encode(h.finalize())[..12])
 }
 
-/// Resolve the `(priority_id, ad_type_id)` the demo flight will
-/// reference. Picks the seeded "Standard" priority and
-/// "Medium Rectangle" ad type per `taxonomy::seed_default_taxonomy`.
 async fn lookup_default_taxonomy(
     pool: &PgPool,
     org_id: &str,
@@ -283,10 +221,6 @@ async fn lookup_default_taxonomy(
     Ok((priority_id, ad_type_id))
 }
 
-/// True when default taxonomy has been seeded for `project_id`. Lets
-/// `run` re-seed a project orphaned by an interrupted earlier run
-/// (project row committed, taxonomy tx not) instead of skipping forever
-/// on the `project_was_new` guard. See knievel-ads/knievel#31.
 async fn taxonomy_seeded(pool: &PgPool, org_id: &str, project_id: &str) -> Result<bool, SeedError> {
     let mut tx = db::begin_bound(pool, org_id, Some(project_id)).await?;
     let seeded: bool = sqlx::query_scalar(
@@ -382,8 +316,6 @@ async fn upsert_flight(
         tx.commit().await?;
         return Ok(id);
     }
-    // Always-on flight: no start/end date, ad_types matching the
-    // seeded Medium Rectangle, no site/zone restriction.
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO knievel.flights
             (org_id, project_id, campaign_id, external_id, name,
@@ -538,16 +470,6 @@ async fn upsert_zone(
     Ok(id)
 }
 
-/// Mint or reuse a bootstrap bearer. When `supplied` is `Some(t)`,
-/// parses it (must be `kvl_<env>_org_<id_short>_<secret>`) and
-/// either upserts the matching row in `api_tokens` or rotates the
-/// hash so the wire token always works after the call returns.
-/// When `None`, generates a random `kvl_dev_org_<id>_<secret>`.
-///
-/// `display_name` lands in `api_tokens.name` (the same column
-/// `GET /v1/orgs/.../tokens` surfaces) so re-issued tokens are
-/// distinguishable by provenance — `seed-demo bootstrap` vs
-/// `create-org bootstrap` etc.
 pub(crate) async fn upsert_token(
     pool: &PgPool,
     org_id: &str,
@@ -570,8 +492,6 @@ pub(crate) async fn upsert_token(
     let hash = opaque::hash(parsed.secret).map_err(SeedError::HashToken)?;
 
     let mut tx = db::begin_bound(pool, org_id, None).await?;
-    // ON CONFLICT updates the secret hash so re-running with the
-    // same --token rotates the row to match the supplied secret.
     sqlx::query(
         "INSERT INTO knievel.api_tokens
             (id, org_id, scope, role, name, secret_hash)

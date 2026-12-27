@@ -1,27 +1,3 @@
-//! In-process configuration snapshot.
-//!
-//! Phase 3.17. Decision-path RAM cache of every project's
-//! flights, ads, sites, zones, and per-project secrets/flags.
-//! Atomically swappable so reads never block writes.
-//!
-//! Spec: `REQUIREMENTS.md` § 7.2 — refresh is a notify+poll
-//! belt-and-suspenders:
-//!
-//! 1. `LISTEN config_changed` on a long-lived writer connection.
-//!    On notify, diff against the snapshot's current
-//!    `config_version` and pull anything newer.
-//! 2. Poll `SELECT last_value FROM knievel.config_version`
-//!    every 5 s as a backstop. NOTIFY can drop messages under
-//!    load, and Aurora failovers drop the LISTEN session.
-//!
-//! Both triggers reach the same diff-pull path; worst-case
-//! staleness is bounded by the poll interval regardless.
-//!
-//! The in-memory shape is keyed by `(project_id, resource)` so
-//! one process can serve thousands of small projects without
-//! the per-project overhead a per-project snapshot map would
-//! incur.
-
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -31,47 +7,22 @@ use tokio::sync::Notify;
 
 use crate::selection::{Ad, Flight};
 
-/// Wire-level snapshot keyed by project_id. Cheaply cloneable
-/// because every leaf is `Arc`-backed; the swap is one atomic
-/// pointer write.
 #[derive(Debug, Default, Clone)]
 pub struct Snapshot {
     pub config_version: i64,
     pub projects: HashMap<String, Arc<ProjectSnapshot>>,
 }
 
-/// Per-project slice of the snapshot.
 #[derive(Debug, Default)]
 pub struct ProjectSnapshot {
     pub project_id: String,
-    /// Owning org. Carried in-snapshot so the events flusher can
-    /// attach `org_id` to ping rows without a per-request DB
-    /// round-trip (`REQUIREMENTS.md` § 7.3 RLS-by-org).
     pub org_id_for_event: String,
     pub flights: Vec<Flight>,
     pub ads: Vec<Ad>,
     pub sites: Vec<SnapshotSite>,
     pub zones: Vec<SnapshotZone>,
-    /// `ad_id → click_through_url` lookup for `/e/c/...`
-    /// redirect resolution (`API.md` § 4). Populated by the
-    /// snapshot loader from the creative attached to each ad;
-    /// keyed on ad_id so the click endpoint resolves with no
-    /// additional creative-id round-trip beyond what the
-    /// signed payload already carries. Ads whose creative has
-    /// no `clickThroughUrl` simply don't appear here — the
-    /// click handler falls through to a safe placeholder.
     pub click_through_urls: HashMap<i64, String>,
-    /// `creative_id → creative` lookup for the decision response's
-    /// typed `creative` block (`API.md` § 1 / § 3.5). Carries the
-    /// per-kind fields plus, for `templated` creatives, the Liquid
-    /// source pulled from the joined template so the decision
-    /// handler can render `body` server-side with no DB round-trip
-    /// (Phase 6.8). Keyed on creative_id; an ad whose `creative_id`
-    /// isn't here simply gets a null `creative`.
     pub creatives: HashMap<i64, SnapshotCreative>,
-    /// Current HMAC signing secret. The decision endpoint signs
-    /// new URLs with this; the event endpoints accept either
-    /// this OR `hmac_secret_previous` (during the 8 h overlap).
     pub hmac_secret: Vec<u8>,
     pub hmac_secret_previous: Option<Vec<u8>>,
     pub allow_force_decision: bool,
@@ -84,36 +35,17 @@ pub struct SnapshotSite {
     pub aliases: Vec<String>,
 }
 
-/// A creative as the decision path sees it. Mirrors the
-/// `API.md` § 3.5 `oneOf` (the `kind` column is the
-/// discriminator) and carries the joined template's `name` and
-/// Liquid `source` so the decision handler can build the typed
-/// `creative` block — and render `templated` bodies — entirely
-/// from RAM.
 #[derive(Debug, Clone)]
 pub struct SnapshotCreative {
     pub id: i64,
-    /// `image` | `html` | `native` | `templated`.
     pub kind: String,
     pub image_url: Option<String>,
     pub width: Option<i32>,
     pub height: Option<i32>,
     pub alt: Option<String>,
-    /// Verbatim HTML for `html` creatives.
     pub body: Option<String>,
-    /// The referenced template's `name` (`creative_templates.name`),
-    /// echoed as `creative.template` in the decision response for
-    /// `native`/`templated` creatives. `None` for image/html.
     pub template_name: Option<String>,
-    /// The referenced template's Liquid `source`
-    /// (`creative_templates.template`). Present only when the
-    /// template carries a renderable body — i.e. for `templated`
-    /// creatives. `native` creatives leave this `None` (the caller
-    /// renders client-side).
     pub template_source: Option<String>,
-    /// The creative's `values` map. Defaults to an empty object
-    /// when the column is NULL so the renderer and the wire shape
-    /// always see an object.
     pub values: serde_json::Value,
     pub click_through_url: Option<String>,
 }
@@ -124,15 +56,9 @@ pub struct SnapshotZone {
     pub site_id: i64,
 }
 
-/// The handle handlers actually carry. `read()` returns a cheap
-/// `Arc<Snapshot>` that's a consistent view across the whole
-/// request — no torn reads.
 #[derive(Clone)]
 pub struct SnapshotStore {
     inner: Arc<RwLock<Arc<Snapshot>>>,
-    /// Bumped by the loader on every successful swap. Tests
-    /// `await_at_least(version)` on this to coordinate with the
-    /// background task without sleeps.
     pub bumped: Arc<Notify>,
 }
 
@@ -148,15 +74,10 @@ impl SnapshotStore {
         Self::new(Snapshot::default())
     }
 
-    /// Atomic read. Returned `Arc` is a consistent point-in-time
-    /// view; subsequent swaps don't affect it.
     pub fn read(&self) -> Arc<Snapshot> {
         Arc::clone(&self.inner.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Atomic write. Replaces the entire snapshot in one pointer
-    /// swap; readers either see the old or the new, never a
-    /// half-built state.
     pub fn swap(&self, next: Snapshot) {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         *guard = Arc::new(next);
@@ -171,9 +92,6 @@ impl Default for SnapshotStore {
     }
 }
 
-/// Read the current `config_version` sequence value. Used both
-/// at boot (to initialize the snapshot's version) and by the
-/// 5 s poll backstop.
 pub async fn read_config_version(pool: &PgPool) -> Result<i64, sqlx::Error> {
     let row = sqlx::query("SELECT last_value FROM knievel.config_version")
         .fetch_one(pool)
@@ -182,16 +100,6 @@ pub async fn read_config_version(pool: &PgPool) -> Result<i64, sqlx::Error> {
     Ok(v)
 }
 
-/// Background task: notify+poll snapshot loader. Runs forever
-/// until the parent task is dropped. The loader is intentionally
-/// resilient — every error path logs and retries with backoff
-/// rather than panicking, since a missed reload is recoverable
-/// (worst case: we serve a stale snapshot for a few seconds)
-/// and a panic would tear down the parent runtime.
-///
-/// `reload` is the user-supplied function that fetches the
-/// fresh snapshot from the DB. Splitting it out keeps this
-/// module testable without a real Postgres connection.
 pub async fn run_loader<F, Fut>(pool: PgPool, store: SnapshotStore, mut reload: F)
 where
     F: FnMut(PgPool) -> Fut + Send,
@@ -201,23 +109,12 @@ where
     let mut tick = interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    // Cold load.
     match reload(pool.clone()).await {
         Ok(snap) => store.swap(snap),
         Err(e) => tracing::error!(error = %e, "snapshot cold load failed; will retry"),
     }
 
-    // NOTIFY listener integration is deferred — sqlx 0.8's
-    // PgListener works against a writer connection but the
-    // surrounding "diff and merge" path needs the events_raw
-    // tables (Phase 3.20+) to materialize the per-resource
-    // selects. For Phase 3.17 we rely on the 5 s poll loop to
-    // pick up version drift, which the spec documents as the
-    // backstop and a sufficient guarantee on its own.
-    //
-    // See `REQUIREMENTS.md` § 7.2: "worst-case staleness is
-    // bounded by the poll interval regardless of NOTIFY
-    // behavior."
+    // There is no NOTIFY listener, so this poll alone bounds how stale a snapshot gets.
     loop {
         tick.tick().await;
         let cur_version = store.read().config_version;
@@ -238,16 +135,8 @@ where
     }
 }
 
-/// Concrete snapshot reload: read every project's config from the DB
-/// into a fresh [`Snapshot`]. This is the function `run_loader` calls.
-///
-/// Cross-tenant by necessity — one process serves all projects — so it
-/// reads under `SET LOCAL ROLE knievel_loader`, a `BYPASSRLS`
-/// background-only role provisioned by the operator (see
-/// `MIGRATION_RX.md`). The per-request path keeps strict per-tenant
-/// RLS; only this trusted in-process loader is exempt. `SET LOCAL`
-/// scopes the role to this one transaction, so it can never leak back
-/// onto the pool's request-serving connections.
+// The snapshot spans every tenant, so it is read as the role that bypasses RLS; `SET LOCAL` ends
+// that with the transaction.
 pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL ROLE knievel_loader")
@@ -259,7 +148,6 @@ pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot, sqlx::Error> {
         .await?
         .try_get(0)?;
 
-    // Seed one ProjectSnapshot per active project.
     let mut projects: HashMap<String, ProjectSnapshot> = HashMap::new();
     for r in sqlx::query(
         "SELECT id, org_id, hmac_secret, allow_force_decision \
@@ -275,8 +163,8 @@ pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot, sqlx::Error> {
                 project_id: id,
                 org_id_for_event: r.try_get("org_id")?,
                 hmac_secret: r.try_get("hmac_secret")?,
-                // Rotation overlap (hmac_secret_previous) is not modeled
-                // on the projects row yet; None = no previous secret.
+                // The `projects` table holds no previous secret, so a rotated secret has no
+                // overlap yet.
                 hmac_secret_previous: None,
                 allow_force_decision: r.try_get("allow_force_decision")?,
                 ..Default::default()
@@ -284,7 +172,6 @@ pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot, sqlx::Error> {
         );
     }
 
-    // Flights — join priorities for the numeric tier; dates → epoch ms.
     for r in sqlx::query(
         "SELECT f.project_id, f.id, f.campaign_id, c.advertiser_id, p.tier, \
                 (extract(epoch from f.start_date) * 1000)::bigint AS start_ms, \
@@ -314,7 +201,6 @@ pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot, sqlx::Error> {
         }
     }
 
-    // Ads.
     for r in sqlx::query(
         "SELECT project_id, id, flight_id, creative_id, weight, is_active FROM knievel.ads",
     )
@@ -333,7 +219,6 @@ pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot, sqlx::Error> {
         }
     }
 
-    // Sites.
     for r in sqlx::query("SELECT project_id, id, url, aliases FROM knievel.sites")
         .fetch_all(&mut *tx)
         .await?
@@ -348,7 +233,6 @@ pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot, sqlx::Error> {
         }
     }
 
-    // Zones.
     for r in sqlx::query("SELECT project_id, id, site_id FROM knievel.zones")
         .fetch_all(&mut *tx)
         .await?
@@ -362,7 +246,6 @@ pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot, sqlx::Error> {
         }
     }
 
-    // click_through_urls: ad_id → its creative's click_through_url.
     for r in sqlx::query(
         "SELECT a.project_id, a.id AS ad_id, c.click_through_url \
          FROM knievel.ads a \
@@ -380,16 +263,8 @@ pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot, sqlx::Error> {
         }
     }
 
-    // Creatives — keyed by creative_id, with the template name +
-    // Liquid source joined in for `native`/`templated` rendering.
-    //
-    // The `ct.project_id = c.project_id` predicate is load-bearing:
-    // this runs under the BYPASSRLS loader role, and the creatives FK
-    // on `template_id` references the *global* template PK, so without
-    // it a creative that somehow carried another project's template_id
-    // would pull that tenant's template name/source into this
-    // project's map. The same-project guard makes the loader
-    // self-defending regardless of how the row was written.
+    // The loader bypasses RLS and `template_id` can reference any project's template, so the
+    // `ct.project_id` predicate alone keeps another tenant's template out.
     for r in sqlx::query(
         "SELECT c.project_id, c.id, c.kind, c.image_url, c.width, c.height, \
                 c.alt, c.body, c.values, c.click_through_url, \
@@ -456,8 +331,6 @@ mod tests {
 
     #[test]
     fn store_read_holds_consistent_view_across_swaps() {
-        // A reader holding an Arc<Snapshot> from before a swap
-        // continues to see the old version (no torn reads).
         let s = SnapshotStore::new(make_snap(1));
         let pre = s.read();
         s.swap(make_snap(2));
@@ -473,7 +346,6 @@ mod tests {
             s2.bumped.notified().await;
             s2.read().config_version
         });
-        // Yield once so the waiter gets to register.
         tokio::task::yield_now().await;
         s.swap(make_snap(7));
         let v = waiter.await.unwrap();

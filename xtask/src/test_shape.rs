@@ -1,9 +1,3 @@
-//! Validate that every top-level integration-test target is discoverable by an
-//! intentional CI selector.
-//!
-//! This is a classification gate, not proof that ignored tests execute or that
-//! any test meaningfully exercises tenancy, acceptance, or chaos behavior.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -154,8 +148,6 @@ fn validate_shape(
             )));
         }
     }
-    // Read the field in production code as well as tests; target names are
-    // useful context in debugger output and should never silently be empty.
     if targets.iter().any(|target| target.name.is_empty()) {
         return Err(XtaskError::Check("empty test target name".to_string()));
     }

@@ -1,17 +1,3 @@
-//! Ephemeral database fixture.
-//!
-//! `ephemeral()` creates a fresh, uniquely-named Postgres database
-//! against the cluster reachable via `DATABASE_URL`, provisions the
-//! `knievel` schema and `pgcrypto` extension (operator-equivalent
-//! steps — see `MIGRATION_RX.md` "One-time provisioning"), runs all
-//! migrations, and returns a connected pool.
-//!
-//! The DB is **not** auto-cleaned: the caller (or CI's job
-//! teardown) is responsible. `ephemeral_drop` is provided for
-//! tests that want explicit cleanup; in practice CI's per-job
-//! Postgres service container is destroyed at job end so leakage
-//! is bounded by the job lifetime.
-
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::env;
@@ -47,12 +33,6 @@ pub struct EphemeralDb {
     pub name: String,
 }
 
-/// Provision a fresh ephemeral test database.
-///
-/// Requires `DATABASE_URL` to point at a Postgres cluster reachable
-/// with `CREATE DATABASE` privileges. The connection string's
-/// database name is replaced with a unique throwaway name; the
-/// rest (host, port, user, password, query string) is preserved.
 pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
     let admin_url = env::var("DATABASE_URL").map_err(FixtureError::DatabaseUrl)?;
 
@@ -62,22 +42,8 @@ pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
         .await
         .map_err(|e| FixtureError::during("connecting to admin DB", e))?;
 
-    // The Postgres docker image creates `POSTGRES_USER` as a
-    // SUPERUSER, and Postgres superusers bypass RLS unconditionally
-    // — even with `FORCE ROW LEVEL SECURITY` — which silently
-    // defeats every cross-tenant isolation test. Drop superuser
-    // (keep CREATEDB so we can still mint ephemerals) so the role
-    // is gated by FORCE'd policies, matching production where the
-    // app role is non-superuser per `MIGRATION_RX.md`.
-    //
-    // Many test processes call `ephemeral()` concurrently; the
-    // SELECT/ALTER pair has to be serialized at the cluster
-    // level or the second-and-subsequent ALTERs trip the
-    // mid-flight loss of privilege. `pg_advisory_xact_lock` with
-    // a deterministic key is the standard recipe — first caller
-    // does the work, the rest no-op once they see rolsuper
-    // already false. The lock releases automatically when the
-    // wrapping transaction commits.
+    // The Postgres image's user is a superuser, and a superuser bypasses even forced RLS, so every
+    // isolation test would pass for the wrong reason.
     {
         let mut tx = admin
             .begin()
@@ -93,11 +59,8 @@ pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
                 .await
                 .map_err(|e| FixtureError::during("checking admin role attributes", e))?;
         if is_super {
-            // Provision the BYPASSRLS background-loader role while we're
-            // still superuser — only a superuser can grant BYPASSRLS.
-            // Cluster-global and idempotent across concurrent ephemerals.
-            // The in-process snapshot loader and rollup `SET LOCAL ROLE`
-            // to it for cross-tenant reads; the request path never does.
+            // Only a superuser can grant BYPASSRLS, so the loader role is made before this role is
+            // demoted.
             sqlx::query(
                 "DO $$ BEGIN \
                    CREATE ROLE knievel_loader NOLOGIN BYPASSRLS; \
@@ -110,28 +73,12 @@ pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| FixtureError::during("granting knievel_loader to app role", e))?;
-            // Wrap the ALTER in a savepoint so a failure (some
-            // managed Postgres tiers refuse self-alter even from
-            // a SUPERUSER; observed once on a CI Postgres 16 run)
-            // can be caught and we can fall through if the role
-            // has somehow already reached the desired state. With
-            // the savepoint we keep the outer txn alive for the
-            // commit below.
-            //
-            // Substitute the literal role name rather than using
-            // the `CURRENT_USER` keyword. Postgres 16.13 rejects
-            // `ALTER ROLE CURRENT_USER NOSUPERUSER` with
-            // "permission denied to alter role" even when the
-            // session is a verified superuser (`rolsuper=true`,
-            // `is_superuser` GUC `on`); using the literal role
-            // name takes the bug-prone code path out of the loop.
+            // Postgres 16.13 refuses `ALTER ROLE CURRENT_USER NOSUPERUSER` even for a superuser,
+            // so the role is named.
             let role_name: String = sqlx::query_scalar("SELECT current_user::text")
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| FixtureError::during("reading current_user for role name", e))?;
-            // Quote-escape to handle role names with special
-            // chars / case-sensitivity. Use double-quote escaping
-            // — Postgres identifier rules.
             let quoted = format!("\"{}\"", role_name.replace('"', "\"\""));
             let alter_sql = format!("ALTER ROLE {quoted} NOSUPERUSER CREATEDB");
             sqlx::query("SAVEPOINT role_downgrade")
@@ -164,12 +111,6 @@ pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
                         FixtureError::during("re-checking role state after ALTER failed", e)
                     })?;
                     if still {
-                        // Diagnostic dump — Postgres is rejecting
-                        // self-alter despite rolsuper=true. Most
-                        // Postgres-tier configurations should let
-                        // a SUPERUSER ALTER themselves; if this
-                        // fires we want to see the actual session
-                        // state to debug.
                         let diag: (String, String, bool, bool, bool, bool, String, String) =
                             sqlx::query_as(
                                 "SELECT current_user::text, session_user::text,
@@ -192,11 +133,6 @@ pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
                             e,
                         ));
                     }
-                    // Else: the role is NOSUPERUSER (somehow
-                    // already in the right state — a parallel
-                    // process beat us to the alter, or the
-                    // managed Postgres pre-provisioned the
-                    // role). Continue.
                 }
             }
         }
@@ -205,8 +141,6 @@ pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
             .map_err(|e| FixtureError::during("committing role-downgrade tx", e))?;
     }
 
-    // uuid v4 simple = 32 hex chars; truncate to 16 to keep the DB
-    // name comfortably below Postgres's 63-char NAMEDATALEN limit.
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let name = format!("knievel_test_{}", &suffix[..16]);
 
@@ -217,12 +151,7 @@ pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
     drop(admin);
 
     let url = replace_dbname_in_url(&admin_url, &name)?;
-    // `after_connect` runs on every connection the pool hands out,
-    // so sqlx's migrator (which creates `_sqlx_migrations` on its
-    // first connection) sees `search_path = knievel, public` and
-    // lands the tracking table in the knievel schema rather than
-    // public. Mirrors the production `ALTER ROLE knievel_app SET
-    // search_path = ...` recipe in MIGRATION_RX.md.
+    // The `search_path` puts sqlx's `_sqlx_migrations` table in the `knievel` schema.
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .after_connect(|conn, _meta| {
@@ -237,9 +166,6 @@ pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
         .await
         .map_err(|e| FixtureError::during("connecting to ephemeral DB", e))?;
 
-    // Operator-equivalent provisioning. In production these are
-    // run once by a cluster admin per `MIGRATION_RX.md`; tests
-    // re-run them per ephemeral DB.
     sqlx::query("CREATE SCHEMA IF NOT EXISTS knievel")
         .execute(&pool)
         .await
@@ -254,18 +180,8 @@ pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
         .map_err(FixtureError::Migrate)?;
     migrator.run(&pool).await.map_err(FixtureError::Migrate)?;
 
-    // Grant the BYPASSRLS loader role SELECT on this DB's tables and
-    // sequences (`config_version` is a sequence). The app role owns them
-    // so it can grant; BYPASSRLS exempts the loader from RLS but not from
-    // table privileges. Guarded on the role existing — it's provisioned
-    // out-of-band (the superuser branch above, ci.yml, or compose init);
-    // if absent, only loader-dependent tests fail, not the whole DB suite.
-    // The snapshot loader only ever SELECTs, but the hourly rollup
-    // (also a `SET LOCAL ROLE knievel_loader` path) writes the two
-    // rollup tables: it INSERT/UPDATEs `events_rollup` (ON CONFLICT
-    // DO UPDATE needs both) and UPDATEs the watermark row. BYPASSRLS
-    // exempts the loader from RLS but not from table privileges, so
-    // those writes need explicit grants here.
+    // BYPASSRLS lifts row policies but not table privileges, so the loader still needs these
+    // grants.
     sqlx::query(
         "DO $$ BEGIN \
            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'knievel_loader') THEN \
@@ -284,16 +200,8 @@ pub async fn ephemeral() -> Result<EphemeralDb, FixtureError> {
     Ok(EphemeralDb { pool, url, name })
 }
 
-/// Drop the ephemeral database. Optional cleanup; CI tears the
-/// service container down regardless.
-///
-/// `pool.close()` waits for the test's own pool to drain, but
-/// API tests typically clone the pool into `AppState` (held by
-/// `poem::test::TestClient`), and those cloned handles can keep
-/// backends alive past `close()`. Postgres then refuses
-/// `DROP DATABASE` with "is being accessed by other users".
-/// We pre-empt that by terminating every backend on the
-/// ephemeral database before issuing the drop.
+// Clones of the pool can outlive `close()`, and Postgres refuses to drop a database with open
+// connections, so they are terminated first.
 pub async fn ephemeral_drop(db: EphemeralDb) -> Result<(), FixtureError> {
     let admin_url = env::var("DATABASE_URL").map_err(FixtureError::DatabaseUrl)?;
     let pool = db.pool;
@@ -319,15 +227,11 @@ pub async fn ephemeral_drop(db: EphemeralDb) -> Result<(), FixtureError> {
     Ok(())
 }
 
-/// Where the migrations live, relative to this crate. The crate
-/// is at `testlib/`, the migrations at `migrations/` of the repo
-/// root.
 fn migrations_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../migrations")
 }
 
 fn replace_dbname_in_url(url: &str, new_dbname: &str) -> Result<String, FixtureError> {
-    // postgres://user:pass@host:port/dbname?query#frag
     let (base, tail) = match url.find('?') {
         Some(i) => (&url[..i], &url[i..]),
         None => (url, ""),

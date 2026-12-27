@@ -1,20 +1,3 @@
-//! Integration test: decision-time templated rendering (Phase 6.8).
-//!
-//! Exercises the full path the unit tests can't: a `templated`
-//! creative stored in Postgres → loaded into the in-RAM snapshot via
-//! the BYPASSRLS loader → rendered server-side at decision time →
-//! returned in `decisions[].creative.body` over real HTTP.
-//!
-//! Two properties:
-//!   1. A `templated` creative renders against its `values` plus the
-//!      injected decision context (the freshly-signed click/impression
-//!      URLs, placement id, snapshot version).
-//!   2. Cross-tenant render isolation — the per-project `creatives`
-//!      map means project A's decision renders A's template, never B's,
-//!      even though one snapshot holds both.
-//!
-//! Skipped (with a warning) when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use serde_json::json;
@@ -42,9 +25,6 @@ async fn seed(db_url: &str, org: &str, project: &str, token: &str) -> Result<See
     .await?)
 }
 
-/// Insert a Liquid creative-template + a `templated` creative that
-/// references it, then repoint the seeded ad at the templated creative
-/// so selection picks it. Returns the templated creative_id.
 async fn install_templated_creative(
     pool: &sqlx::PgPool,
     out: &SeedDemoOutput,
@@ -125,9 +105,6 @@ async fn post_decision(
     resp.json().await.value().deserialize()
 }
 
-/// A `templated` creative renders its Liquid body server-side and the
-/// rendered HTML carries both the creative's `values` and the
-/// freshly-signed click URL.
 #[tokio::test]
 async fn templated_creative_renders_in_decision() -> Result<()> {
     if skip_if_no_db() {
@@ -142,7 +119,6 @@ async fn templated_creative_renders_in_decision() -> Result<()> {
     )
     .await?;
 
-    // Template touches every injected context channel + a value.
     let src = r#"<a href="{{ ad.click_url }}" data-imp="{{ ad.impression_url }}">{{ values.title }} @ {{ placement.id }} v{{ decision.snapshot_version }}</a>"#;
     install_templated_creative(
         &db.pool,
@@ -177,7 +153,6 @@ async fn templated_creative_renders_in_decision() -> Result<()> {
         json!("https://demo.example.com/widgets")
     );
 
-    // The real creative_id (not the old hardcoded 0) is surfaced.
     assert!(ad["creative_id"].as_i64().unwrap() > 0, "real creative_id");
 
     let rendered = ad["creative"]["body"].as_str().expect("rendered body");
@@ -199,9 +174,6 @@ async fn templated_creative_renders_in_decision() -> Result<()> {
     Ok(())
 }
 
-/// Two projects in two orgs, each with its own templated creative, are
-/// served from one snapshot. Each project's decision renders its own
-/// template — the other tenant's `values` never leak in.
 #[tokio::test]
 async fn templated_render_is_tenant_isolated() -> Result<()> {
     if skip_if_no_db() {
@@ -242,7 +214,6 @@ async fn templated_render_is_tenant_isolated() -> Result<()> {
     )
     .await?;
 
-    // One snapshot holds both tenants (loader reads across orgs).
     let snapshot = SnapshotStore::new(load_snapshot(db.pool.clone()).await?);
     let cli = TestClient::new(build_app(db.pool.clone(), snapshot));
 

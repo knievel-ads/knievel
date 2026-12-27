@@ -1,16 +1,3 @@
-//! Role enum.
-//!
-//! Five roles, ordered by privilege from `Reader` (least) up to
-//! `OrgOwner` (most). The `Ord` derive uses declaration order, so
-//! `Role::Reader < Role::Editor < Role::Admin < Role::OrgAdmin <
-//! Role::OrgOwner`. Per `AUTH.md` "Authorization", an "at least
-//! editor" check is `role >= Role::Editor`.
-//!
-//! Wire form is kebab-case (`reader`, `editor`, `admin`,
-//! `org-admin`, `org-owner`) — matches the strings used in
-//! `AUTH.md`, the JWT `knievel.role` claim, and the `api_tokens`
-//! `role` column's CHECK constraint.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -63,7 +50,6 @@ mod tests {
         assert!(Role::Editor < Role::Admin);
         assert!(Role::Admin < Role::OrgAdmin);
         assert!(Role::OrgAdmin < Role::OrgOwner);
-        // "At least editor" idiom — exercised at the boundary.
         assert!(Role::Admin >= Role::Editor);
         assert!(Role::OrgOwner >= Role::Editor);
     }

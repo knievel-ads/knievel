@@ -1,13 +1,3 @@
-//! Read-only taxonomy — channels, priorities, ad_types.
-//!
-//! Phase 3.13. Per `API.md` § 3.9 these are read-only via the
-//! API in v0; rows are seeded at project creation by
-//! `seed_default_taxonomy` (called from the `create_project`
-//! handler). Write endpoints are post-v0
-//! (`REQUIREMENTS.md` § 11 roadmap).
-//!
-//! Spec refs: `API.md` § 3.9.
-
 use poem::web::Data;
 use poem_openapi::{param::Path, payload::Json, ApiResponse, Object, OpenApi};
 
@@ -231,7 +221,6 @@ impl TaxonomyApi {
             Ok(t) => t,
             Err(e) => return forbid(PrioritiesResp::Forbidden, e),
         };
-        // Ordered by tier per API.md: lower tier wins.
         let sql = format!("SELECT id, name, tier, {TS} FROM knievel.priorities ORDER BY tier");
         match sqlx::query_as::<_, Priority>(&sql)
             .fetch_all(&mut *tx)
@@ -360,13 +349,6 @@ impl TaxonomyApi {
     }
 }
 
-/// Insert default channels / priorities / ad_types for a freshly
-/// created project. Caller has already begun a tenant-bound
-/// transaction with `org_id` and `project_id` set, so RLS lets
-/// the inserts through. The seed shape is stable across knievel
-/// versions; the post-v0 write endpoints (`REQUIREMENTS.md` § 11
-/// roadmap) will replace this for projects that need custom
-/// taxonomies.
 pub async fn seed_default_taxonomy(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &str,

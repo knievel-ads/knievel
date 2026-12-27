@@ -1,23 +1,11 @@
-//! API tests: advertisers CRUD.
-//!
-//! Phase 3.8. Covers the basic CRUD contract from `TESTING.md`
-//! § 6.4 (`create_returns_201`, read 404, round-trip,
-//! cross-tenant). Etag/pagination/batch-upsert tests come online
-//! as their handler features land.
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
 
 struct Fixture {
     db: testlib::db::EphemeralDb,
-    /// Plaintext bearer for `(org_a, pj_a)` editor.
     pj_a_editor: String,
-    /// Plaintext bearer for `(org_a, pj_a)` reader.
     pj_a_reader: String,
-    /// Plaintext bearer for `(org_b, pj_b)` editor.
     pj_b_editor: String,
 }
 
@@ -148,7 +136,6 @@ async fn cross_tenant_advertisers_get() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Create one in pj_a; pj_b's editor cannot see it.
     let resp = cli
         .post("/v1/projects/pj_a/advertisers")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -159,7 +146,6 @@ async fn cross_tenant_advertisers_get() -> Result<()> {
     let body: serde_json::Value = resp.json().await.value().deserialize();
     let id = body["id"].as_i64().unwrap();
 
-    // pj_b editor → pj_a's resource → 403 wrong_tenant.
     let resp = cli
         .get(format!("/v1/projects/pj_a/advertisers/{id}"))
         .header("Authorization", format!("Bearer {}", f.pj_b_editor))
@@ -205,7 +191,6 @@ async fn list_get_patch_round_trip() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Create.
     let resp = cli
         .post("/v1/projects/pj_a/advertisers")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -216,7 +201,6 @@ async fn list_get_patch_round_trip() -> Result<()> {
     let id = body["id"].as_i64().unwrap();
     let original_etag = body["etag"].as_str().unwrap().to_string();
 
-    // List shows it.
     let resp = cli
         .get("/v1/projects/pj_a/advertisers")
         .header("Authorization", format!("Bearer {}", f.pj_a_reader))
@@ -227,7 +211,6 @@ async fn list_get_patch_round_trip() -> Result<()> {
     let items = body["items"].as_array().unwrap();
     assert!(items.iter().any(|i| i["id"].as_i64() == Some(id)));
 
-    // GET by id.
     let resp = cli
         .get(format!("/v1/projects/pj_a/advertisers/{id}"))
         .header("Authorization", format!("Bearer {}", f.pj_a_reader))
@@ -237,7 +220,6 @@ async fn list_get_patch_round_trip() -> Result<()> {
     let body: serde_json::Value = resp.json().await.value().deserialize();
     assert_eq!(body["name"], serde_json::json!("RoundTrip"));
 
-    // PATCH name; etag changes.
     let resp = cli
         .patch(format!("/v1/projects/pj_a/advertisers/{id}"))
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -249,7 +231,6 @@ async fn list_get_patch_round_trip() -> Result<()> {
     assert_eq!(body["name"], serde_json::json!("Renamed"));
     assert_ne!(body["etag"].as_str().unwrap(), original_etag);
 
-    // GET unknown id → 404.
     let resp = cli
         .get("/v1/projects/pj_a/advertisers/9999999")
         .header("Authorization", format!("Bearer {}", f.pj_a_reader))

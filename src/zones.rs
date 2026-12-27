@@ -1,10 +1,3 @@
-//! Zones — `/v1/projects/{projectId}/zones`.
-//!
-//! Phase 3.12. Zones carry a `site_id` FK; otherwise they're a
-//! straight CRUD shape.
-//!
-//! Spec refs: `API.md` § 3.8.
-
 use poem::web::Data;
 use poem_openapi::{
     param::{Path, Query},

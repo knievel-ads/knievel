@@ -1,17 +1,3 @@
-//! Migration linter (`REQUIREMENTS.md` § 7.1.1 gate (2)).
-//!
-//! Walks `.sql` files in the configured directory and rejects:
-//!
-//! 1. `ALTER TABLE ... DISABLE ROW LEVEL SECURITY`
-//! 2. `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`
-//! 3. `CREATE TABLE` in the `knievel` schema without a paired
-//!    `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` in the same file.
-//! 4. `CREATE POLICY` whose `USING` clause does not reference
-//!    `current_setting('knievel.project_id')` (the documented
-//!    session-scoped tenant binding).
-//!
-//! Tests in `xtask/tests/fixtures/migrations/` per `TESTING.md` § 10.1.
-
 use crate::error::XtaskError;
 use regex::Regex;
 use std::collections::HashSet;
@@ -44,17 +30,12 @@ pub fn run(path: PathBuf) -> Result<(), XtaskError> {
     }
 }
 
-/// Strip SQL line comments (`-- ...`) and block comments (`/* ... */`).
-/// Naive: a string literal containing `--` would be partially eaten,
-/// but migrations don't put SQL keywords in user-data string literals.
 fn strip_sql_comments(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let bytes = sql.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            // Skip to end of line, preserving the newline so line
-            // numbers remain stable for any future error reporting.
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -97,13 +78,10 @@ fn collect_sql_files(path: &Path) -> Result<Vec<PathBuf>, XtaskError> {
 pub(crate) fn lint_file(file: &Path, content: &str) -> Result<Vec<String>, regex::Error> {
     let mut v = Vec::new();
     let f = file.display();
-    // Strip SQL comments first; otherwise prose like
-    // "the linter rejects CREATE TABLE in knievel" inside a `--`
-    // comment trips rule 3 with a phantom table named `in`.
+    // Comments go first, because prose in one can look like a statement.
     let content = strip_sql_comments(content);
     let content = content.as_str();
 
-    // Rule 1: DISABLE ROW LEVEL SECURITY rejected unconditionally.
     let disable = Regex::new(r"(?i)disable\s+row\s+level\s+security")?;
     if disable.is_match(content) {
         v.push(format!(
@@ -111,7 +89,6 @@ pub(crate) fn lint_file(file: &Path, content: &str) -> Result<Vec<String>, regex
         ));
     }
 
-    // Rule 2: NO FORCE ROW LEVEL SECURITY rejected unconditionally.
     let no_force = Regex::new(r"(?i)no\s+force\s+row\s+level\s+security")?;
     if no_force.is_match(content) {
         v.push(format!(
@@ -119,8 +96,6 @@ pub(crate) fn lint_file(file: &Path, content: &str) -> Result<Vec<String>, regex
         ));
     }
 
-    // Rule 3: every CREATE TABLE in the knievel schema must have a
-    // paired ENABLE ROW LEVEL SECURITY in the same file.
     let in_knievel_searchpath =
         Regex::new(r"(?i)set\s+search_path\s+to\s+knievel\b")?.is_match(content);
 
@@ -163,23 +138,6 @@ pub(crate) fn lint_file(file: &Path, content: &str) -> Result<Vec<String>, regex
         }
     }
 
-    // Rule 4: every CREATE POLICY must reference a session-scoped
-    // tenant binding — either `knievel.project_id` (project-scoped
-    // resources) or `knievel.org_id` (org-scoped resources like
-    // organizations, api_tokens, audit_log). REQUIREMENTS.md
-    // § 7.1.1 gate (2) rule 4 says "or equivalent session-scoped
-    // tenant binding"; both GUCs are set by the principal
-    // extractor and are first-class tenant identifiers.
-    //
-    // We scan the whole CREATE POLICY statement (up to its
-    // terminating `;`) rather than just the `USING(...)` capture,
-    // so that:
-    //   - multi-line USING bodies with nested parens (e.g. a
-    //     subquery) parse correctly without a balanced-paren
-    //     scanner;
-    //   - a policy whose tenant binding lives in `WITH CHECK`
-    //     rather than `USING` (insert-only policies) is also
-    //     accepted.
     let policy = Regex::new(r"(?is)create\s+policy[^;]*;")?;
     for mat in policy.find_iter(content) {
         let block_lower = mat.as_str().to_lowercase();
@@ -250,8 +208,6 @@ mod tests {
 
     #[test]
     fn real_migrations_are_clean() {
-        // Sanity: every committed migration in `migrations/` lints
-        // clean. Catches regressions when a new migration lands.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()

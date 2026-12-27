@@ -1,8 +1,3 @@
-//! API tests for the admin SPA's org-browser handshake —
-//! `getOrg` and `listProjects` (Phase 7.5). Each requires a
-//! reader-or-higher bearer scoped to the org in the path;
-//! cross-tenant access returns 403 wrong_tenant.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
@@ -82,8 +77,6 @@ async fn list_projects_returns_envelope_with_null_cursor() -> Result<()> {
     let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
     assert!(names.contains(&"Project One"));
     assert!(names.contains(&"Project Two"));
-    // 7.5 wires the envelope but doesn't paginate (TEXT-id
-    // tuple cursor lands in 6.5).
     assert!(body["next_cursor"].is_null());
     Ok(())
 }
@@ -164,8 +157,6 @@ async fn list_projects_filtered_by_external_id_returns_empty_when_no_match() -> 
 
 #[tokio::test]
 async fn list_projects_filtered_by_external_id_respects_org_isolation() -> Result<()> {
-    // Same external_id in two orgs — the RLS-bound query
-    // returns only the row in the principal's org.
     if std::env::var("DATABASE_URL").is_err() {
         eprintln!("DATABASE_URL not set; skipping.");
         return Ok(());
@@ -211,8 +202,6 @@ async fn list_projects_other_org_returns_403() -> Result<()> {
     assert_eq!(resp.0.status(), poem::http::StatusCode::FORBIDDEN);
     Ok(())
 }
-
-// --- fixture helpers (duplicated per CLAUDE.md convention) ---
 
 async fn seed_org(pool: &sqlx::PgPool, org: &str, name: &str) -> Result<()> {
     let mut tx = testlib::tenant::begin_bound(pool, org, None).await?;

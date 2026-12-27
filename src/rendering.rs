@@ -1,22 +1,3 @@
-//! Server-side Liquid creative rendering (Phase 6.8).
-//!
-//! A `templated` creative carries a Liquid source (on `creative_templates`)
-//! and a `values` map (on the creative). At decision time the source is
-//! rendered against `values` plus a small injected context — the ad's
-//! signed click/impression URLs, the placement id, and the snapshot
-//! version — and the resulting HTML is returned in the decision
-//! response's `creative.body`. Mirrors Kevel's Ad Template semantics so
-//! RX migrations can lift their template source verbatim (`API.md` § 3.6).
-//!
-//! Security: Liquid is sandboxed. `with_stdlib()` registers only the
-//! standard filters/tags, and we never register partials, so there is no
-//! `include`/filesystem/network reach. `values` is authored by
-//! authenticated project editors (and validated against the template's
-//! JSON Schema at write time), so it is trusted at the same level as a
-//! `kind=html` creative's verbatim `body`; output is intentionally NOT
-//! auto-escaped, matching the spec's example templates which inject
-//! `values.*` into HTML attributes raw. A size cap bounds runaway output.
-
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
     #[error("building liquid parser")]
@@ -31,11 +12,8 @@ pub enum RenderError {
     TooLarge { max: usize, rendered: usize },
 }
 
-/// Cap on rendered output bytes — a coarse guard against a runaway
-/// template. Per-template render-time caps are a follow-up.
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
-/// The injected decision context available to creative templates.
 #[derive(Clone, Copy)]
 pub struct RenderCtx<'a> {
     pub ad_id: i64,
@@ -45,18 +23,13 @@ pub struct RenderCtx<'a> {
     pub snapshot_version: i64,
 }
 
-/// A Liquid parser with only the standard library — no partials, so no
-/// `include`/filesystem/network tags are reachable. Mirrors the
-/// parse-on-write parser in `creative_templates.rs`.
+// The standard library without partials, so a template can't include a file.
 pub fn parser() -> Result<liquid::Parser, RenderError> {
     liquid::ParserBuilder::with_stdlib()
         .build()
         .map_err(RenderError::Parser)
 }
 
-/// Render a `templated` creative's Liquid `source` against `values` plus
-/// the injected decision context. Returns the rendered HTML, or an error
-/// on parse/render failure or output exceeding [`MAX_OUTPUT_BYTES`].
 pub fn render_templated(
     source: &str,
     values: &serde_json::Value,
@@ -113,11 +86,6 @@ mod tests {
 
     #[test]
     fn undefined_value_surfaces_as_error() {
-        // Liquid 0.26 is strict on undefined access. A creative's `values`
-        // is synced paired with its template (schema-validated), so this
-        // only fires on a genuine template/value mismatch — which the
-        // decision handler treats as no-fill for that ad rather than
-        // failing the request.
         assert!(render_templated("[{{ values.missing }}]", &serde_json::json!({}), ctx()).is_err());
     }
 
@@ -128,7 +96,6 @@ mod tests {
 
     #[test]
     fn output_over_cap_errors() {
-        // A loop that blows past the byte cap.
         let src = "{% for i in (1..200000) %}xxxx{% endfor %}";
         let err = render_templated(src, &serde_json::json!({}), ctx());
         assert!(err.is_err(), "expected output-cap error");

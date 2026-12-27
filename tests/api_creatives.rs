@@ -1,12 +1,3 @@
-//! API tests: creatives + creative_templates.
-//!
-//! Phase 3.10. Includes the cross-cutting risk #1 spike — round
-//! a JSON Schema document through `POST /creative-templates` and
-//! `GET /creative-templates/{id}`, asserting the parsed JSON value
-//! is preserved bit-for-bit through poem-openapi's typed surface.
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
@@ -93,9 +84,6 @@ async fn creative_template_json_schema_round_trips() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // A representative JSON Schema document — properties block,
-    // required array, additionalProperties, mixed types, nesting.
-    // This is the shape `API.md` § 3.6 documents.
     let schema = serde_json::json!({
         "type": "object",
         "required": ["title", "body", "ctaText"],
@@ -121,11 +109,9 @@ async fn creative_template_json_schema_round_trips() -> Result<()> {
     resp.assert_status(poem::http::StatusCode::CREATED);
     let body: serde_json::Value = resp.json().await.value().deserialize();
     let id = body["id"].as_i64().unwrap();
-    // Schema preserved bit-for-bit on the create response.
     assert_eq!(body["schema"], schema, "schema preserved on create");
     assert_eq!(body["version"].as_i64(), Some(1));
 
-    // GET round-trip — same schema.
     let resp = cli
         .get(format!("/v1/projects/pj_a/creative-templates/{id}"))
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -135,7 +121,6 @@ async fn creative_template_json_schema_round_trips() -> Result<()> {
     let body: serde_json::Value = resp.json().await.value().deserialize();
     assert_eq!(body["schema"], schema, "schema preserved on GET");
 
-    // PATCH the schema; version bumps.
     let new_schema = serde_json::json!({"type": "object", "properties": {}});
     let resp = cli
         .patch(format!("/v1/projects/pj_a/creative-templates/{id}"))
@@ -161,7 +146,6 @@ async fn creative_kind_validation_and_round_trip() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Bad kind → 400.
     let resp = cli
         .post("/v1/projects/pj_a/creatives")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -173,7 +157,6 @@ async fn creative_kind_validation_and_round_trip() -> Result<()> {
         .await;
     resp.assert_status(poem::http::StatusCode::BAD_REQUEST);
 
-    // image without image_url → 400.
     let resp = cli
         .post("/v1/projects/pj_a/creatives")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -185,7 +168,6 @@ async fn creative_kind_validation_and_round_trip() -> Result<()> {
         .await;
     resp.assert_status(poem::http::StatusCode::BAD_REQUEST);
 
-    // Valid image creative.
     let resp = cli
         .post("/v1/projects/pj_a/creatives")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -206,7 +188,6 @@ async fn creative_kind_validation_and_round_trip() -> Result<()> {
     assert_eq!(body["kind"], serde_json::json!("image"));
     assert_eq!(body["width"].as_i64(), Some(728));
 
-    // GET cross-tenant → 403.
     let resp = cli
         .get(format!("/v1/projects/pj_a/creatives/{id}"))
         .header("Authorization", format!("Bearer {}", f.pj_b_editor))

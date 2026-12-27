@@ -1,17 +1,3 @@
-//! OpenAPI tag enum used by every `#[OpenApi]` impl across the
-//! resource modules. Each variant becomes a tag in the emitted
-//! spec; the openapi-generator (and language clients downstream)
-//! shard operations into one API class per tag — without this,
-//! every operation collapses into a single `DefaultApi` in the
-//! generated Ruby gem (and equivalents elsewhere).
-//!
-//! Variant names are chosen so the generated Ruby classes read
-//! idiomatically (`Knievel::AdvertisersApi`,
-//! `Knievel::CreativeTemplatesApi`, etc.). Doc comments on each
-//! variant flow through to the tag's `description` in the spec.
-//!
-//! See `PHASES.md` Phase 4.10 follow-up for context.
-
 use poem_openapi::Tags;
 
 #[derive(Tags)]

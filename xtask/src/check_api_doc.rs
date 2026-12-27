@@ -1,19 +1,3 @@
-//! API.md ↔ openapi.yaml coverage gate
-//! (`DOCUMENTATION_PLAN.md` § 11.2).
-//!
-//! For every operation in `openapi.yaml`, the operation's path
-//! must appear at least once inside a markdown table row in
-//! `API.md`. Today's `API.md` documents endpoints in tables
-//! shaped:
-//!
-//!     | `GET` | `/v1/projects/{projectId}/advertisers` | List. |
-//!
-//! The check is intentionally simple — substring containment of
-//! the path in any table-cell line. Adding a new endpoint to the
-//! spec without putting a row in `API.md` fails the gate;
-//! a documented row that's not in the spec fails too (a removal
-//! was forgotten).
-
 use std::collections::HashSet;
 use std::fs;
 
@@ -21,8 +5,6 @@ use crate::error::XtaskError;
 use regex::Regex;
 use serde_yaml::Value;
 
-/// Normalize paths so spec-side `{project_id}` and doc-side
-/// `{projectId}` compare equal: every `{...}` becomes `{}`.
 fn normalize(parameter: &Regex, path: &str) -> String {
     parameter.replace_all(path, "{}").into_owned()
 }
@@ -42,13 +24,7 @@ pub fn run() -> Result<(), XtaskError> {
         .map(|d| normalize(&parameter, d))
         .collect();
 
-    // One-way gate: every spec path must be in API.md, but
-    // API.md is allowed to document future / system / aspirational
-    // endpoints that aren't in the spec yet (members API, ad-
-    // library `:batchUpsert` deferred to Phase 6.4, `/metrics`,
-    // etc.). Reverse coverage would require curating an allow-list
-    // of "intentionally documented but not yet shipped" paths,
-    // which rots faster than it helps.
+    // One way only: `API.md` may describe endpoints that aren't built yet.
     let undocumented: Vec<&String> = spec_paths
         .iter()
         .filter(|p| !documented_norm.contains(&normalize(&parameter, p)))
@@ -76,9 +52,6 @@ pub fn run() -> Result<(), XtaskError> {
     }
 }
 
-/// Read `openapi.yaml` and return every `paths:` key. We compare
-/// path strings as-is (with `{param}` substitutions) — `API.md`
-/// uses the same `{projectId}` shape.
 fn collect_spec_paths(path: &str) -> Result<Vec<String>, XtaskError> {
     let raw =
         fs::read_to_string(path).map_err(|e| XtaskError::step(format!("reading {path}"), e))?;
@@ -96,20 +69,11 @@ fn collect_spec_paths(path: &str) -> Result<Vec<String>, XtaskError> {
     Ok(out)
 }
 
-/// Read `API.md` and return the set of paths that appear in any
-/// table row. We accept any line containing a backtick-wrapped
-/// path that starts with `/`, because the doc uses several table
-/// shapes (`| GET | path | desc |`, `| POST | path | desc |`,
-/// short summary lines, etc.).
 fn collect_documented_paths(path: &str) -> Result<HashSet<String>, XtaskError> {
     let raw =
         fs::read_to_string(path).map_err(|e| XtaskError::step(format!("reading {path}"), e))?;
     let mut documented: HashSet<String> = HashSet::new();
     for line in raw.lines() {
-        // Look for paths inside backticks. Inner content may be a
-        // bare path (`/v1/projects/...`) or a method+path pair
-        // (`POST /v1/projects/...` — used in section headings); we
-        // accept any whitespace-separated token starting with `/`.
         let mut rest = line;
         while let Some(start) = rest.find('`') {
             let after = &rest[start + 1..];

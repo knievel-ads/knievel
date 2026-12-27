@@ -1,13 +1,3 @@
-//! API tests: `:batchUpsert` contract.
-//!
-//! Phase 3.14. Covers the `API.md` "Write contract" and the
-//! `TESTING.md` § 6.4 batch row: 200 success with all rows
-//! upserted, 422 batch_partial_failure with deterministic
-//! `details[]` on per-row failure, 403 wrong_tenant, transaction
-//! rollback on any error.
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
@@ -73,9 +63,6 @@ fn build_app(pool: sqlx::PgPool) -> impl poem::Endpoint {
     knievel::server::routes().data(state)
 }
 
-/// Happy path: a 3-row batch advertisers upsert returns 200 with
-/// all three rows, and a re-run of the same external_ids
-/// rewrites them in place (etag bumps, ids stable).
 #[tokio::test]
 async fn batch_upsert_advertisers_round_trip() -> Result<()> {
     if std::env::var("DATABASE_URL").is_err() {
@@ -105,7 +92,6 @@ async fn batch_upsert_advertisers_round_trip() -> Result<()> {
     let id1 = items[0]["id"].as_i64().unwrap();
     let etag1 = items[0]["etag"].as_str().unwrap().to_string();
 
-    // Re-run: same external_ids — ids stable, etag rotates.
     let body2 = serde_json::json!({
         "items": [
             {"external_id": "a1", "name": "A1-renamed"},
@@ -131,7 +117,6 @@ async fn batch_upsert_advertisers_round_trip() -> Result<()> {
     Ok(())
 }
 
-/// Cross-tenant: pj_b's editor can't drive a batch into pj_a.
 #[tokio::test]
 async fn cross_tenant_advertisers_batch_upsert() -> Result<()> {
     if std::env::var("DATABASE_URL").is_err() {
@@ -154,9 +139,6 @@ async fn cross_tenant_advertisers_batch_upsert() -> Result<()> {
     Ok(())
 }
 
-/// All-or-nothing rollback: a campaign batch with one bad
-/// advertiser_id rolls back every row and returns
-/// `batch_partial_failure` with the offending index.
 #[tokio::test]
 async fn batch_upsert_campaigns_partial_failure_rolls_back() -> Result<()> {
     if std::env::var("DATABASE_URL").is_err() {
@@ -166,7 +148,6 @@ async fn batch_upsert_campaigns_partial_failure_rolls_back() -> Result<()> {
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
 
-    // Create one advertiser to reference legitimately.
     let resp = cli
         .post("/v1/projects/pj_a/advertisers")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -176,8 +157,6 @@ async fn batch_upsert_campaigns_partial_failure_rolls_back() -> Result<()> {
     let body: serde_json::Value = resp.json().await.value().deserialize();
     let adv_id = body["id"].as_i64().unwrap();
 
-    // Index 0 OK, index 1 has a bogus advertiser_id → entire batch
-    // rolls back. After the failure, no campaigns visible.
     let body = serde_json::json!({
         "items": [
             {"external_id": "c1", "advertiser_id": adv_id, "name": "C1"},
@@ -202,7 +181,6 @@ async fn batch_upsert_campaigns_partial_failure_rolls_back() -> Result<()> {
     assert_eq!(details[0]["code"], serde_json::json!("fk_not_found"));
     assert_eq!(details[0]["field"], serde_json::json!("advertiserId"));
 
-    // Confirm rollback: GET list returns zero campaigns.
     let resp = cli
         .get("/v1/projects/pj_a/campaigns")
         .header("Authorization", format!("Bearer {}", f.pj_a_editor))
@@ -216,10 +194,6 @@ async fn batch_upsert_campaigns_partial_failure_rolls_back() -> Result<()> {
     Ok(())
 }
 
-/// Placeholder cross-tenant tests for the remaining 5 resources —
-/// all share the same `open_project_tx` prologue so a single
-/// short test per resource is sufficient (the wrong_tenant branch
-/// is the bit that varies). Each self-skips without `DATABASE_URL`.
 macro_rules! cross_tenant_batch_test {
     ($name:ident, $path:expr, $row:expr) => {
         #[tokio::test]

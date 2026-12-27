@@ -150,6 +150,9 @@ Verify before assuming:
 - **Background loops belong to `server::Background`,** which stops them
   and flushes queued events at shutdown. Don't `tokio::spawn` and drop
   the handle.
+- **A comment is one `//` sentence naming a constraint the code can't
+  show.** Write `///` only where it is published: clap turns it into
+  `--help`, and poem-openapi into `openapi.yaml` and the Ruby gem.
 - **Spec follow-ups stay in `PHASES.md` Notes**, not as code
   comments. Prevents rot when the spec is updated.
 - **`xtask` subcommand pattern**: stub the file in the phase
@@ -224,10 +227,8 @@ Future sessions: don't relearn these.
 5. **`nextest` `binary(/regex/)` parse-fails** when no binary
    matches. `--no-tests=pass` only handles "filter parsed but
    matched no tests at runtime." The filter must resolve to at
-   least one binary at parse time. If a slice has no real tests
-   yet, drop a comment-only file in `tests/` whose name matches
-   the filter (e.g. `tests/api_placeholder.rs` for
-   `binary(/^api/)`).
+   least one binary at parse time, so a slice needs a file whose
+   name matches its filter before CI can select it.
 
 6. **Local composite actions need an explicit checkout first.**
    `uses: ./.github/actions/rust-setup` can't be resolved until

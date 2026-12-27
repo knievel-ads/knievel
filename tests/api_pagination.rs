@@ -1,15 +1,3 @@
-//! API tests: cursor pagination contract from `API.md` §
-//! "Pagination."
-//!
-//! Phase 3.33. Exercises `listAdvertisers` as the canonical
-//! representative of the 8 paginated demand+inventory list
-//! endpoints — they share `crate::pagination::{resolve,
-//! next_cursor}`, so per-resource coverage on any one of them
-//! validates the contract for all of them. Per-resource
-//! divergence (different SQL table) is caught at compile time.
-//!
-//! Skipped when `DATABASE_URL` is not set.
-
 use poem::test::TestClient;
 use poem::EndpointExt;
 use testlib::Result;
@@ -264,9 +252,7 @@ async fn list_cross_resource_cursor_rejected() -> Result<()> {
     }
     let f = setup().await?;
     let cli = TestClient::new(build_app(f.db.pool.clone()));
-    // Seed enough campaigns to mint a real `campaigns` cursor.
     for i in 0..15 {
-        // Need an advertiser first (FK).
         let adv_body = serde_json::json!({
             "name": format!("Adv {i}"),
             "external_id": format!("adv_for_camp_{i}"),
@@ -299,7 +285,6 @@ async fn list_cross_resource_cursor_rejected() -> Result<()> {
             .assert_status(poem::http::StatusCode::CREATED);
     }
 
-    // Mint a campaigns cursor.
     let camp_resp = cli
         .get("/v1/projects/pj_a/campaigns?limit=5")
         .header("Authorization", format!("Bearer {}", f.pj_a_reader))
@@ -315,7 +300,6 @@ async fn list_cross_resource_cursor_rejected() -> Result<()> {
         .expect("campaigns has next page")
         .to_owned();
 
-    // Replay against advertisers.
     let resp = cli
         .get(format!(
             "/v1/projects/pj_a/advertisers?cursor={camp_cursor}"

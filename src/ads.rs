@@ -1,13 +1,3 @@
-//! Ads — `/v1/projects/{projectId}/ads`.
-//!
-//! Phase 3.11. Inline-creative variant only — the body must
-//! provide `creative_id`. The `oneOf` reference variant
-//! (`ad_library_item_id`) is reserved by the schema (`ads_kind_check`
-//! constraint) but lands as additive surface in 3.28 alongside
-//! the Ad Library handler.
-//!
-//! Spec refs: `API.md` § 3.4.
-
 use poem::web::Data;
 use poem_openapi::{
     param::{Path, Query},

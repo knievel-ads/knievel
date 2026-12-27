@@ -1,17 +1,3 @@
-//! Org-scoped handlers — `/v1/orgs/{orgId}/...`.
-//!
-//! Phase 3.3 lands the first two:
-//!   - `POST /v1/orgs/{orgId}/projects` — create a project.
-//!   - `GET  /v1/orgs/{orgId}/projects/{projectId}` — read.
-//!
-//! Both run inside a tenant-bound transaction (`knievel.org_id`
-//! GUC set) so the projects-table RLS policy enforces isolation
-//! at the DB layer in addition to the principal check at the
-//! handler.
-//!
-//! Spec refs: `API.md` § 2.1, `AUTH.md` "Authorization,"
-//! `REQUIREMENTS.md` § 4, § 7.1.1.
-
 use poem::web::Data;
 use poem_openapi::{
     param::{Header, Path, Query},
@@ -29,10 +15,6 @@ use crate::taxonomy;
 
 pub struct OrgApi;
 
-/// Row shape returned by the projects-table queries below. Mirrors
-/// `ProjectResponse` minus the wire formatting (snake-case here,
-/// passed through poem-openapi's `#[derive(Object)]` rename rules
-/// on the response).
 #[derive(sqlx::FromRow)]
 struct ProjectRow {
     id: String,
@@ -248,7 +230,6 @@ impl OrgApi {
         let principal = auth.0;
         let path_org_id = org_id.0;
 
-        // Authz: org match + role >= org-admin.
         if principal.org_id != path_org_id {
             return CreateProjectResponse::Forbidden(Json(ErrorEnvelope::of(
                 "wrong_tenant",
@@ -283,10 +264,8 @@ impl OrgApi {
             }
         };
 
-        // Idempotency: check for an existing row keyed on
-        // (org_id, NULL project, key, route, body_hash). The
-        // route literal is the operation's `oai` path; if a future
-        // refactor moves it, the same hash must move with it.
+        // Stored idempotency rows are keyed on this literal, so it must not change when the route
+        // moves.
         const ROUTE: &str = "POST /v1/orgs/{org_id}/projects";
         let body_hash = match idempotency::body_hash(&body.0) {
             Ok(h) => h,
@@ -315,7 +294,6 @@ impl OrgApi {
                         }
                         Ok(_) | Err(_) => {
                             tracing::warn!("idempotency replay payload incompatible; re-executing");
-                            // Fall through to fresh execution below.
                         }
                     }
                 }
@@ -325,7 +303,7 @@ impl OrgApi {
                         "Idempotency-Key reused with a different request body",
                     )));
                 }
-                Ok(CheckResult::Fresh) => {} // proceed
+                Ok(CheckResult::Fresh) => {}
                 Err(e) => {
                     tracing::error!(error = %e, "idempotency check failed");
                     return CreateProjectResponse::Internal(Json(ErrorEnvelope::of(
@@ -338,8 +316,6 @@ impl OrgApi {
 
         let new_id = random_pj_id();
 
-        // `to_char` formats timestamps as RFC 3339 in SQL so the
-        // wire shape doesn't depend on a sqlx time-crate feature.
         let insert_sql = format!(
             "INSERT INTO knievel.projects (id, org_id, external_id, name)
              VALUES ($1, $2, $3, $4)
@@ -371,11 +347,8 @@ impl OrgApi {
             }
         };
 
-        // Bind knievel.project_id mid-transaction so the taxonomy
-        // RLS policies (project_id-scoped) let the seed inserts
-        // through, then seed default channels / priorities /
-        // ad_types under the new project. Same transaction → seed
-        // is atomic with the project create.
+        // The taxonomy policies are scoped by project, so the project is bound before its taxonomy
+        // is seeded.
         if let Err(e) = sqlx::query("SELECT set_config('knievel.project_id', $1, true)")
             .bind(&response.id)
             .execute(&mut *tx)
@@ -395,9 +368,8 @@ impl OrgApi {
             )));
         }
 
-        // Store the idempotency row inside the same transaction so
-        // a crash between insert and store can't leave a
-        // half-applied state.
+        // Stored in the same transaction, so a crash can't leave a project whose retry would
+        // create a second one.
         if let Some(key) = idempotency_key.0.as_deref() {
             let stored_body = match serde_json::to_vec(&response) {
                 Ok(b) => b,
@@ -593,12 +565,7 @@ impl OrgApi {
         auth: BearerAuth,
         state: Data<&AppState>,
         org_id: Path<String>,
-        // `limit` accepted but capped (DoS protection); the
-        // cursor envelope is non-paginating today.
         limit: Query<Option<i64>>,
-        // Optional caller-assigned external id; when set the
-        // result is at most one row (or zero, with a 200 + empty
-        // items array — the same shape as a not-found list).
         external_id: Query<Option<String>>,
     ) -> ListProjectsResponse {
         let principal = auth.0;
@@ -675,9 +642,6 @@ impl OrgApi {
     }
 }
 
-/// Generate a `pj_<12 hex chars>` id. Uses `OsRng` (already pulled
-/// in via argon2's `password_hash::rand_core`) so we don't need a
-/// direct `rand` dep.
 fn random_pj_id() -> String {
     use argon2::password_hash::rand_core::{OsRng, RngCore};
     let mut bytes = [0u8; 6];

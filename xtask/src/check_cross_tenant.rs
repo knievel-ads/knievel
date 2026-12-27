@@ -1,16 +1,3 @@
-//! Cross-tenant endpoint coverage gate
-//! (`REQUIREMENTS.md` § 7.1.1 gate (1), `TESTING.md` § 6.5).
-//!
-//! Walks the OpenAPI spec, lists every `/v1/projects/{p}/...`
-//! operation, and fails if any operation lacks an entry in
-//! `tests/cross_tenant_manifest.toml` proving a paired negative
-//! test exists.
-//!
-//! Until `openapi.yaml` lands (Phase 2.8), the gate runs in
-//! "skipped" mode — prints an info line and exits 0. Once the spec
-//! exists and Phase 3 starts adding endpoints, every new
-//! `/v1/projects/{p}/...` operation must be registered before merge.
-
 use crate::error::XtaskError;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -30,8 +17,6 @@ struct Manifest {
 struct Entry {
     path: String,
     method: String,
-    /// Test name documented in the entry — diagnostic value only;
-    /// the gate doesn't run it. Tests run via `cargo nextest`.
     #[expect(
         dead_code,
         reason = "names the covering test for whoever reads the manifest"
@@ -128,13 +113,11 @@ fn collect_project_scoped_endpoints(spec: &serde_yaml::Value) -> Vec<(String, St
     out
 }
 
-/// Project-scoped paths look like `/v1/projects/{<param>}/...`.
 fn is_project_scoped(path: &str) -> bool {
     let prefix = "/v1/projects/{";
     if !path.starts_with(prefix) {
         return false;
     }
-    // Past the prefix, expect `<paramName>}/<more>` — i.e. `}/`.
     path[prefix.len()..].contains("}/")
 }
 
@@ -147,7 +130,7 @@ mod tests {
         assert!(is_project_scoped("/v1/projects/{projectId}/advertisers"));
         assert!(is_project_scoped("/v1/projects/{p}/decisions"));
         assert!(!is_project_scoped("/v1/orgs/{orgId}/projects"));
-        assert!(!is_project_scoped("/v1/projects/{projectId}")); // org-level project read
+        assert!(!is_project_scoped("/v1/projects/{projectId}"));
         assert!(!is_project_scoped("/healthz"));
     }
 

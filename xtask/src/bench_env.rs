@@ -1,16 +1,3 @@
-//! `xtask bench-env` — emit a host fingerprint as JSON.
-//!
-//! Phase 5.9. The fingerprint pins down the hardware + toolchain
-//! a benchmark run was captured on so future readers can decide
-//! whether a delta is real (same hardware) or noise (different
-//! runner). Captured into `bench/results/v<X>.json` under the
-//! `env` key by `xtask bench-all`; can also be invoked
-//! standalone for debugging.
-//!
-//! Output is intentionally a flat object — diffing two fingerprints
-//! between runs is trivially `jq` -able. Schema is documented
-//! in `bench/results/SCHEMA.md`.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
@@ -26,9 +13,6 @@ pub fn run() -> Result<(), XtaskError> {
     Ok(())
 }
 
-/// Public accessor used by `bench_all::run` so the orchestrator
-/// can splice the fingerprint into the unified results JSON
-/// without shelling out to itself.
 pub fn collect() -> Value {
     let mut env = BTreeMap::<&'static str, Value>::new();
     env.insert("captured_at_utc", json!(now_utc()));
@@ -92,8 +76,6 @@ fn hostname() -> String {
 
 fn os_release() -> String {
     let s = read_trim("/etc/os-release");
-    // Pull `PRETTY_NAME=...` for a one-liner; fall back to raw
-    // contents if the file shape is unexpected.
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
             return rest.trim_matches('"').to_string();
@@ -118,10 +100,6 @@ fn cpu_cores_logical() -> u64 {
 }
 
 fn cpu_mhz_max() -> f64 {
-    // Best-effort. /proc/cpuinfo has `cpu MHz` per logical core
-    // (current freq, may be governor-throttled). Take the max
-    // across reported values; the bench's CPU governor section
-    // discloses whether throttling was on.
     let s = read_trim("/proc/cpuinfo");
     s.lines()
         .filter_map(|l| l.strip_prefix("cpu MHz"))
@@ -141,7 +119,6 @@ fn mem_total_kb() -> u64 {
     let s = read_trim("/proc/meminfo");
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            // Format: `MemTotal:       16384000 kB`.
             return rest
                 .split_whitespace()
                 .next()

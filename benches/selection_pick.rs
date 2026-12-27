@@ -1,18 +1,3 @@
-//! Criterion micro-benchmark for the decision selection inner
-//! loop (`TESTING.md` § 8). Measures `filter` → `priority` →
-//! `weighted_random` for representative pool sizes — the
-//! lower bound on what `decide_pure` does per placement, before
-//! HMAC sign + response shape construction.
-//!
-//! Phase 5.7 — original sweep over flight count at 100% match.
-//! Phase 5.9 — extends with selectivity (1%, 10%, 50%, 100%) so
-//! we can decompose filter cost from priority + weighted_random
-//! cost.
-//!
-//! Run:
-//!
-//!     cargo bench --bench selection_pick
-
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 
 use knievel::selection::{filter, priority, weighted_random, BlockSet, Placement};

@@ -1,22 +1,3 @@
-//! Doc fenced-code-block syntax check
-//! (`DOCUMENTATION_PLAN.md` § 11.2).
-//!
-//! Walks every `.md` file in the repo, extracts each fenced code
-//! block, and parses by language tag:
-//!
-//! - `rust` → `syn::parse_file`
-//! - `yaml` → `serde_yaml::from_str::<serde_yaml::Value>`
-//! - `json` → `serde_json::from_str::<serde_json::Value>`
-//!
-//! Blocks tagged with the suffix `,ignore` are skipped — same
-//! semantics as `rustdoc`. Unknown language tags (`text`,
-//! `console`, `sh`, `bash`, `sql`, etc.) are skipped without
-//! complaint; this gate is opt-in by language.
-//!
-//! Skips entire directories that we don't author: `.git`,
-//! `target`, `node_modules`, `web/admin/node_modules`, the
-//! generated `knievel-ruby` checkout.
-
 use std::fs;
 use std::path::Path;
 
@@ -106,23 +87,13 @@ pub fn run() -> Result<(), XtaskError> {
     }
 }
 
-/// One fenced code block extracted from a markdown file.
 struct FencedBlock {
-    /// Language tag without modifiers — `rust`, `yaml`, etc.
     lang: Option<String>,
-    /// True when the fence carried `,ignore` (or any
-    /// comma-separated `ignore` modifier).
     ignored: bool,
-    /// 1-based line number of the opening fence.
     start_line: usize,
-    /// Raw body of the block (between the fences).
     body: String,
 }
 
-/// Tiny markdown fence parser. Handles ```lang and ```lang,ignore
-/// shapes. Doesn't handle nested fences (nobody nests
-/// triple-backticks inside triple-backticks); ignores indented
-/// fences (we author code blocks at column 0).
 fn extract_fenced_blocks(path: &Path) -> Result<Vec<FencedBlock>, XtaskError> {
     let content = fs::read_to_string(path)
         .map_err(|e| XtaskError::step(format!("reading {}", path.display()), e))?;
@@ -134,10 +105,6 @@ fn extract_fenced_blocks(path: &Path) -> Result<Vec<FencedBlock>, XtaskError> {
             continue;
         }
         let info = trimmed.trim_start_matches('`').trim();
-        if info.is_empty() {
-            // Closing fence with no info — but we treat any opening
-            // ``` with empty info as an unmarked code block; skip.
-        }
         let mut parts = info.split(',').map(str::trim);
         let lang_raw = parts.next().unwrap_or("");
         let mut ignored = false;
@@ -153,7 +120,6 @@ fn extract_fenced_blocks(path: &Path) -> Result<Vec<FencedBlock>, XtaskError> {
         };
         let start_line = idx + 1;
 
-        // Consume body until the closing ```.
         let mut body = String::new();
         let mut closed = false;
         for (_, body_line) in iter.by_ref() {
@@ -228,6 +194,5 @@ mod tests {
         let p = write_tmp("unknown", "```text\nanything\n```\n");
         let blocks = extract_fenced_blocks(&p).unwrap();
         assert_eq!(blocks[0].lang.as_deref(), Some("text"));
-        // Run-level test: skipping happens in run(), not the parser.
     }
 }

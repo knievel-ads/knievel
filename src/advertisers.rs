@@ -1,12 +1,3 @@
-//! Advertisers — `POST/GET/PATCH /v1/projects/{projectId}/advertisers[/{id}]`.
-//!
-//! Phase 3.8. First project-scoped CRUD resource. Validates the
-//! handler shape that 3.9–3.13 reuse (the `crud_contract!` macro
-//! lands as the extraction in 3.9 once the duplication is real).
-//!
-//! Spec refs: `API.md` § 3.1, `AUTH.md` "Project resources",
-//! `REQUIREMENTS.md` § 5.
-
 use poem::web::Data;
 use poem_openapi::{
     param::{Path, Query},
@@ -362,9 +353,6 @@ impl AdvertisersApi {
             Ok(tx) => tx,
             Err(e) => return forbidden_update(e),
         };
-        // COALESCE makes per-field null-means-unchanged. updated_at
-        // and etag bump on every PATCH so callers' If-Match (which
-        // lands with the etag-aware update path) sees fresh values.
         let sql = format!(
             "UPDATE knievel.advertisers
              SET name = COALESCE($2, name),
@@ -464,15 +452,11 @@ impl AdvertisersApi {
                         code: code.into(),
                         message: default_msg.unwrap_or("row failed validation").into(),
                     });
-                    // Single tx: bail on first error (subsequent
-                    // statements would error against the aborted
-                    // tx anyway). Spec is "all-or-nothing".
                     break;
                 }
             }
         }
         if !details.is_empty() {
-            // Roll back the aborted transaction explicitly.
             crate::db::rollback(tx).await;
             return BatchUpsertAdvertisersResp::PartialFailure(Json(
                 BatchErrorEnvelope::partial_failure(total, details),

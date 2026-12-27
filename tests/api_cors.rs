@@ -1,14 +1,3 @@
-//! API tests: CORS middleware behavior.
-//!
-//! Phase 7.2. Empty `cfg.api.allowed_origins` → no middleware
-//! installed (no preflight overhead, no `Access-Control-Allow-Origin`
-//! on responses); non-empty → poem's Cors layer wraps the route
-//! with the header/method/origin allow-lists from `UI.md` "CORS".
-//!
-//! No DB needed — the system endpoints (`/healthz`) are served
-//! regardless of `database.url`, and CORS behavior is request-level
-//! middleware.
-
 use poem::http::{header, StatusCode};
 use poem::test::TestClient;
 use poem::{Endpoint, EndpointExt};
@@ -33,13 +22,8 @@ fn config_with_origins(origins: Vec<String>) -> knievel::config::Config {
 
 #[tokio::test]
 async fn empty_config_does_not_install_middleware() {
-    // No CORS layer → preflight OPTIONS hits poem's default
-    // method-not-allowed handler on /healthz (which only serves
-    // GET), and a regular GET with an Origin header gets no
-    // Access-Control-Allow-Origin in the response.
     let cli = TestClient::new(build_app(vec![]));
 
-    // Sanity: a plain GET still works.
     let resp = cli.get("/healthz").send().await;
     resp.assert_status_is_ok();
     assert!(
@@ -50,8 +34,6 @@ async fn empty_config_does_not_install_middleware() {
         "ACAO must not appear when CORS is disabled",
     );
 
-    // GET with an Origin header — still no CORS headers added,
-    // since the middleware isn't in the chain.
     let resp = cli
         .get("/healthz")
         .header(header::ORIGIN, ALLOWED)
@@ -66,9 +48,6 @@ async fn empty_config_does_not_install_middleware() {
         "ACAO must not appear when CORS is disabled (Origin header is irrelevant)",
     );
 
-    // Preflight OPTIONS to /healthz — poem's default routing
-    // doesn't have an OPTIONS handler for /healthz, so the
-    // method routing layer rejects with 405 Method Not Allowed.
     let resp = cli
         .options("/healthz")
         .header(header::ORIGIN, ALLOWED)
@@ -101,8 +80,6 @@ async fn matching_origin_echoes_back_in_response() {
         "ACAO must echo the matching Origin",
     );
 
-    // Bearer-token model means credentials are off — the header
-    // must NOT appear so wildcard origins stay viable later.
     assert!(
         resp.0
             .headers()
@@ -121,10 +98,6 @@ async fn non_matching_origin_is_rejected() {
         .header(header::ORIGIN, NOT_ALLOWED)
         .send()
         .await;
-    // poem's Cors returns CorsError::OriginNotAllowed which
-    // surfaces as 401 (its `error_response` impl). Either way,
-    // there must be no ACAO header in the response — that's
-    // the security-relevant assertion.
     assert!(
         resp.0
             .headers()

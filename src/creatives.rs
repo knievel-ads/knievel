@@ -1,15 +1,3 @@
-//! Creatives — `/v1/projects/{projectId}/creatives`.
-//!
-//! Phase 3.10. The `kind` discriminator is `image | html | native`
-//! (`API.md` § 3.5 oneOf). For v0 the table stores the union of all
-//! kind-specific fields with a CHECK constraint on `kind`; the
-//! handler accepts the full union and the kind-specific validation
-//! ("image creatives must have imageUrl") is enforced at write
-//! time by sending NULLs through.
-//!
-//! Image upload (`POST .../{id}/image`) is wired in 3.32 against
-//! `image_upload::ImageStore`.
-
 use std::sync::Arc;
 
 use poem::web::Data;
@@ -28,9 +16,6 @@ use crate::image_upload::{self, UploadError};
 use crate::orgs::{ErrorBody, ErrorEnvelope};
 use crate::state::AppState;
 
-/// 16 random bytes as hex — stable per upload, distinguishes
-/// repeat uploads of the same creative. argon2's
-/// `password_hash::rand_core` is already in-tree, so no new dep.
 fn random_object_uuid() -> String {
     use argon2::password_hash::rand_core::{OsRng, RngCore};
     let mut bytes = [0u8; 16];
@@ -207,12 +192,6 @@ impl CreativesApi {
         let pj = project_id.0;
         let req = body.0;
 
-        // Validate kind + per-kind required fields. Spec § 3.5:
-        // image needs imageUrl; html needs body; native needs
-        // template_id + values; templated needs template_id +
-        // values, AND the referenced template must carry a non-null
-        // `template` column (validated in-tx after the transaction
-        // is open).
         let kind_err = match req.kind.as_str() {
             "image" => req
                 .image_url
@@ -244,11 +223,6 @@ impl CreativesApi {
             Err(e) => return forbid(CreateResp::Forbidden, e),
         };
 
-        // For `templated` writes, ensure the referenced template
-        // carries a renderer source. `native` references can point
-        // at validation-only templates (template = NULL), but
-        // `templated` must have a Liquid source to render at
-        // decision time.
         if let ("templated", Some(template_id)) = (req.kind.as_str(), req.template_id) {
             let has_source: Option<bool> = sqlx::query_scalar(
                 "SELECT (template IS NOT NULL) FROM knievel.creative_templates WHERE id = $1",
@@ -429,10 +403,8 @@ impl CreativesApi {
             Err(e) => return forbid(UploadImageResp::Forbidden, e),
         };
 
-        // Confirm the creative is visible under the bound tenant
-        // before reading the (potentially large) body. RLS would
-        // otherwise let the `UPDATE` no-op with rows_affected = 0;
-        // the explicit lookup gives us a clean 404.
+        // RLS would turn a creative of another tenant into an `UPDATE` of zero rows, so its
+        // absence is checked for first.
         let exists: Option<(i64,)> =
             match sqlx::query_as("SELECT id FROM knievel.creatives WHERE id = $1")
                 .bind(id)

@@ -1,31 +1,3 @@
-//! JWT validator + JWKS cache.
-//!
-//! Phase 3.26 + follow-up. Stateless JWT validation per `AUTH.md`
-//! "JWTs":
-//!
-//!   1. Header carries a `kid` and an `alg` in the per-issuer
-//!      allow-list (default: `RS256`, `ES256`, `PS256`). `alg:
-//!      none` and `HS*` algorithms are rejected unconditionally.
-//!   2. Signature verifies against the JWK matching `kid`
-//!      (`JwtVerifier::verify`, follow-up).
-//!   3. `iss` matches a configured issuer; `aud` contains the
-//!      configured audience.
-//!   4. `exp` is in the future (30 s clock-skew tolerance);
-//!      `nbf`/`iat` not in the future.
-//!   5. The `knievel` claim parses into the standard authz
-//!      shape — `scope`, `org_id`, optional `project_id`, `role`.
-//!
-//! Two entrypoints:
-//!   * `validate(token, policies, now_secs)` — pure / sync /
-//!     signature-stub. Used by unit tests and the `system::version`
-//!     visibility surface.
-//!   * `JwtVerifier::verify(token).await` — the runtime path
-//!     wired into `BearerAuth`. Adds JWKS fetch + RS256/ES256
-//!     signature verification on top of `validate`.
-//!
-//! Spec refs: `AUTH.md` "JWTs", "JWKS handling", "Startup
-//! Linting and Effective-Policy Visibility."
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, RwLock};
@@ -39,62 +11,33 @@ use serde::Deserialize;
 use crate::auth::{Principal, Role, Scope};
 use crate::config::{ClaimMappingConfig, ClaimMappingRule, JwtIssuerConfig};
 
-/// Errors raised by `validate`. Maps directly to the `code` /
-/// `detail` field surfaced on `401 invalid_token` per
-/// `AUTH.md`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum JwtError {
-    /// Three-segment shape failed.
     Malformed,
-    /// `alg` rejected at the header level.
     AlgorithmRejected,
-    /// `kid` missing from the header.
     MissingKid,
-    /// Signature verification failed against every candidate
-    /// JWK for that issuer's kid.
     Signature,
-    /// `iss` not in the configured allow-list.
     Issuer,
-    /// `aud` doesn't contain the configured audience for the
-    /// matched issuer.
     Audience,
-    /// `exp` in the past, or `nbf`/`iat` in the future.
     Expired,
-    /// The `knievel` claim is missing or doesn't parse.
     ClaimMissing,
     ClaimMalformed,
 }
 
-/// Per-issuer policy. Multiple issuers supported for federation
-/// — see `AUTH.md` "JWKS handling".
 #[derive(Clone, Debug)]
 pub struct IssuerPolicy {
     pub issuer: String,
     pub audience: String,
-    /// Algorithms we accept for *this issuer's* tokens.
     pub algorithms: Vec<String>,
-    /// JWKS URL. None = derive from
-    /// `{issuer}/.well-known/openid-configuration`.
     pub jwks_url: Option<String>,
-    /// Where the authz claim lives. Default: `knievel`.
     pub claim: String,
-    /// Per-issuer claim mapping. Consulted only when the token lacks
-    /// `claim` (e.g. Kubernetes ServiceAccount tokens, which carry no
-    /// `knievel` claim) — derives the principal from standard claims
-    /// such as `sub`. Empty for the common Keycloak case.
     pub claim_mapping: ClaimMappingConfig,
 }
 
-/// Default algorithm allow-list. RSA + ECDSA + RSA-PSS only.
-/// HS* and `none` are explicitly rejected — we never want to
-/// accept symmetric or unsigned tokens.
 pub fn default_algorithms() -> Vec<String> {
     vec!["RS256".into(), "ES256".into(), "PS256".into()]
 }
 
-/// JWKS cache. Cloneable; the inner cache is `RwLock`-guarded.
-/// Real fetches use the `JwksFetcher` trait so wiremock can
-/// stand in during tests.
 #[derive(Clone, Default)]
 pub struct JwksCache {
     inner: Arc<RwLock<HashMap<String, CachedJwks>>>,
@@ -110,12 +53,8 @@ impl JwksCache {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Default cache TTL per spec (`AUTH.md` "JWKS handling": 1 h).
     pub const TTL: Duration = Duration::from_secs(60 * 60);
 
-    /// Returns the cached keys for `issuer` if present and within
-    /// the TTL window. Stale entries are treated as misses; the
-    /// caller is expected to re-fetch and `insert` the result.
     pub fn get(&self, issuer: &str) -> Option<Vec<JsonWebKey>> {
         let g = self.inner.read().ok()?;
         let entry = g.get(issuer)?;
@@ -140,10 +79,6 @@ impl JwksCache {
     }
 }
 
-/// Minimal JWK shape. Real signature verification will need
-/// `kty`, `n`, `e` (RSA) or `crv`, `x`, `y` (ECDSA); for the
-/// 3.26 scaffold we only carry `kid` so the lookup-by-kid path
-/// can be exercised in tests.
 #[derive(Clone, Debug, Deserialize)]
 pub struct JsonWebKey {
     pub kid: String,
@@ -153,9 +88,6 @@ pub struct JsonWebKey {
     pub e: Option<String>,
 }
 
-/// JWT header. `kid` and `alg` are the only fields we touch at
-/// the validation layer — the rest are carried verbatim to the
-/// signature-verify step.
 #[derive(Clone, Debug, Deserialize)]
 pub struct JwtHeader {
     pub alg: String,
@@ -185,11 +117,6 @@ pub struct KnievelClaim {
     pub role: String,
 }
 
-/// Parse the three-segment JWT and validate at the header +
-/// claim level. Signature verification is staged behind the
-/// JWKS fetch, which lands in the 3.26 follow-up — this scaffold
-/// asserts the algorithm allow-list, parses the claim, and
-/// constructs a `Principal`.
 pub fn validate(
     token: &str,
     policies: &[IssuerPolicy],
@@ -203,10 +130,8 @@ pub fn validate(
     let payload_bytes = URL_SAFE_NO_PAD.decode(parts[1]).map_err(malformed)?;
     let header: JwtHeader = serde_json::from_slice(&header_bytes).map_err(malformed)?;
 
-    // Algorithm allow-list check happens before issuer lookup
-    // because `alg: none` is rejected unconditionally — never
-    // letting us accept an unsigned token regardless of issuer
-    // policy.
+    // `alg: none` and `HS*` are refused before the issuer lookup, so no issuer policy can let an
+    // unsigned token in.
     let alg_lower = header.alg.to_ascii_lowercase();
     if alg_lower == "none" {
         return Err(JwtError::AlgorithmRejected);
@@ -247,9 +172,6 @@ pub fn validate(
         }
     }
 
-    // Authz claim: prefer the verbatim `knievel` claim; fall back to
-    // claim_mapping rules when the token lacks it (e.g. Kubernetes SA
-    // tokens, which carry no `knievel` claim).
     let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).map_err(malformed)?;
     match payload.get(&policy.claim) {
         Some(raw_claim) => {
@@ -286,9 +208,6 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Convert a parsed `knievel` claim into a `Principal`. Shared by the
-/// sync `validate` path and the async `JwtVerifier::verify` path so the
-/// scope/role parsing stays in one place.
 fn principal_from_knievel_claim(
     claim: KnievelClaim,
     sub: Option<&str>,
@@ -309,11 +228,6 @@ fn principal_from_knievel_claim(
     })
 }
 
-/// Synthesize a `Principal` from the first claim-mapping rule whose
-/// `match` entries all equal the corresponding top-level string claims
-/// in `claims` (`AUTH.md` "Kubernetes ServiceAccount Tokens": first
-/// matching rule wins). Returns `ClaimMissing` when no rule matches, so
-/// the caller surfaces the same 401 as a token carrying no usable claim.
 fn principal_from_claim_mapping(
     claims: &serde_json::Value,
     rules: &[ClaimMappingRule],
@@ -343,13 +257,6 @@ fn principal_from_claim_mapping(
     })
 }
 
-/// Runtime JWT verifier. Owns the configured issuer policies, the
-/// JWKS cache, and an HTTP client used for `.well-known/openid-
-/// configuration` discovery + JWKS fetches.
-///
-/// Wired into `AppState` at boot (`server::build_state`). Cloning
-/// is cheap — the cache + http client are `Arc`-shared so handlers
-/// don't pay a per-request setup cost.
 #[derive(Clone)]
 pub struct JwtVerifier {
     inner: Arc<JwtVerifierInner>,
@@ -367,10 +274,6 @@ struct JwtVerifierInner {
     http: reqwest::Client,
 }
 
-/// Errors produced while attempting JWKS discovery / fetch. Mapped
-/// to `JwtError::Signature` at the verifier surface so callers see
-/// a single "couldn't verify" outcome and don't have to discriminate
-/// between transport-layer and crypto-layer failures.
 #[derive(Debug, thiserror::Error)]
 enum JwksError {
     #[error("OIDC discovery failed")]
@@ -412,25 +315,15 @@ impl JwtVerifier {
         }
     }
 
-    /// True when at least one issuer policy is configured. Used by
-    /// `verify_bearer` to skip the JWT path entirely on
-    /// deployments that haven't enabled it (and therefore should
-    /// hit the opaque path or return 401).
     pub fn is_enabled(&self) -> bool {
         !self.inner.policies.is_empty()
     }
 
-    /// Configured issuer policies, exposed for `system::version`
-    /// effective-policy visibility.
     pub fn policies(&self) -> &[JwtIssuerConfig] {
         &self.inner.policies
     }
 
-    /// End-to-end verification: parse → match policy → fetch JWKS
-    /// → signature-verify → claim extraction.
     pub async fn verify(&self, token: &str) -> Result<Principal, JwtError> {
-        // Cheap header parse first — gives us alg/kid for fast-fail
-        // on `none`/HS*/missing-kid before any HTTP.
         let header = jsonwebtoken::decode_header(token).map_err(malformed)?;
         if matches!(
             header.alg,
@@ -440,8 +333,6 @@ impl JwtVerifier {
         }
         let kid = header.kid.as_deref().ok_or(JwtError::MissingKid)?;
 
-        // Decode payload (no signature check yet) so we can find
-        // the matching policy by `iss`.
         let parts: Vec<&str> = token.splitn(3, '.').collect();
         if parts.len() != 3 {
             return Err(JwtError::Malformed);
@@ -455,8 +346,6 @@ impl JwtVerifier {
             .find(|p| p.issuer == standard.iss)
             .ok_or(JwtError::Issuer)?;
 
-        // Per-issuer algorithm allow-list. The header already
-        // passed the global HS*/none reject; this narrows further.
         let alg_str = format!("{:?}", header.alg);
         if !policy.algorithms.iter().any(|a| a == &alg_str) {
             return Err(JwtError::AlgorithmRejected);
@@ -466,22 +355,12 @@ impl JwtVerifier {
             .lookup_jwk(&policy.issuer, &policy.jwks_url, kid)
             .await
             .map_err(|err| {
-                // WARN: JWKS-fetch failure is a deployment problem
-                // (issuer URL wrong, network egress blocked, JWKS
-                // rotated and cache stale). Default INFO operators
-                // need to see this.
                 tracing::warn!(?err, issuer = %policy.issuer, "JWKS lookup failed");
                 JwtError::Signature
             })?;
 
         let key = build_decoding_key(&jwk).ok_or(JwtError::Signature)?;
 
-        // jsonwebtoken handles signature + iss + aud + exp + nbf
-        // + iat with leeway in one shot. The claim extraction below
-        // re-parses the payload as serde_json::Value so we can pull
-        // the configured (`policy.claim`) custom claim by name —
-        // jsonwebtoken's typed claims path can't model that without
-        // a generic per-issuer claims type.
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[&policy.issuer]);
         validation.set_audience(&[&policy.audience]);
@@ -505,8 +384,6 @@ impl JwtVerifier {
                 }
             })?;
 
-        // Authz claim: prefer the verbatim `knievel` claim; fall back
-        // to claim_mapping rules when the token lacks it (k8s SA tokens).
         match token_data.claims.get(&policy.claim) {
             Some(raw_claim) => {
                 let claim: KnievelClaim =
@@ -532,8 +409,6 @@ impl JwtVerifier {
             if let Some(k) = keys.iter().find(|k| k.kid == kid).cloned() {
                 return Ok(k);
             }
-            // Cached but kid not present — issuer may have rotated;
-            // fall through to a fresh fetch.
         }
         let keys = self.fetch_jwks(issuer, configured_jwks_url).await?;
         let k = keys
@@ -597,9 +472,8 @@ fn build_decoding_key(jwk: &JsonWebKey) -> Option<DecodingKey> {
             let e = jwk.e.as_deref()?;
             DecodingKey::from_rsa_components(n, e).ok()
         }
-        // ES256 keys carry `crv` + `x` + `y`. Add when a real issuer
-        // ships them; Keycloak's default is RS256 so this isn't on
-        // the hot path for v0.
+        // `default_algorithms` allows `ES256`, but EC keys aren't decoded here, so a token signed
+        // with one is refused.
         _ => None,
     }
 }
@@ -625,9 +499,6 @@ mod tests {
         }
     }
 
-    /// Issuer modeling a Kubernetes API server: tokens carry no
-    /// `knievel` claim, so the principal is derived from `sub` via
-    /// claim_mapping (`AUTH.md` "Kubernetes ServiceAccount Tokens").
     fn policy_with_sa_mapping() -> IssuerPolicy {
         let mut match_claims = std::collections::BTreeMap::new();
         match_claims.insert(
@@ -716,7 +587,6 @@ mod tests {
 
     #[test]
     fn audience_array_membership() {
-        // aud may be a string or an array of strings (RFC 7519 § 4.1.3).
         let t = make_token(
             serde_json::json!({"alg": "RS256", "kid": "k1"}),
             serde_json::json!({
@@ -741,12 +611,10 @@ mod tests {
                 "knievel": {"scope": "org", "org_id": "o", "role": "editor"}
             }),
         );
-        // now = 200; skew = 30; 200-30 = 170 > 100 → Expired.
         assert!(matches!(
             validate(&t, &[policy()], 200),
             Err(JwtError::Expired)
         ));
-        // Within skew: now = 110 → 110-30 = 80 ≤ 100 → ok.
         let p = validate(&t, &[policy()], 110).unwrap();
         assert_eq!(p.role, Role::Editor);
     }
@@ -808,7 +676,6 @@ mod tests {
 
     #[test]
     fn claim_mapping_synthesizes_principal_from_sub() {
-        // A k8s ServiceAccount token: no `knievel` claim, identity in `sub`.
         let t = make_token(
             serde_json::json!({"alg": "RS256", "kid": "k1"}),
             serde_json::json!({
@@ -827,7 +694,6 @@ mod tests {
 
     #[test]
     fn claim_mapping_no_matching_rule_is_claim_missing() {
-        // sub doesn't match any rule → same 401 as a token with no claim.
         let t = make_token(
             serde_json::json!({"alg": "RS256", "kid": "k1"}),
             serde_json::json!({
@@ -844,9 +710,6 @@ mod tests {
 
     #[test]
     fn verbatim_knievel_claim_takes_precedence_over_mapping() {
-        // When both a `knievel` claim AND mapping rules exist, the
-        // claim wins (mapping is a fallback for issuers that can't
-        // carry it).
         let t = make_token(
             serde_json::json!({"alg": "RS256", "kid": "k1"}),
             serde_json::json!({

@@ -1,19 +1,3 @@
-//! Decision API — the hot path.
-//!
-//! Phase 3.18. `POST /v1/projects/{projectId}/decisions` runs
-//! site lookup → `selection::filter` → `selection::priority` →
-//! `selection::weighted_random` → HMAC-signed impression/click
-//! URL minting, all against the in-process snapshot
-//! (`AppState::snapshot`). No DB round-trips on the hot path
-//! once the snapshot is loaded.
-//!
-//! Phase 3.30 wires this into the events flusher
-//! (`AppState::events`) so each pick produces one Decision
-//! event row, and into `audit_log` for `force.*` honored
-//! overrides per `API.md` § 1's three-control gate.
-//!
-//! Spec refs: `API.md` § 1, `REQUIREMENTS.md` § 6.1.
-
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -167,18 +151,11 @@ pub enum DecisionsResp {
     Unavailable(Json<ErrorEnvelope>),
 }
 
-/// Pure (Postgres-free, HTTP-free) result of running selection,
-/// HMAC signing, and event composition for a request. The handler
-/// drains `events` to the bounded mpsc channel; benchmarks discard
-/// them or collect them into a `Vec` sink.
 pub struct DecideOutcome {
     pub response: DecisionsResponse,
     pub events: Vec<events::Event>,
 }
 
-/// Validation errors produced by `decide_pure`. The handler maps
-/// these onto `400` responses; benchmarks treat them as fixture
-/// bugs and panic.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DecideError {
     PlacementsRequired,
@@ -204,17 +181,6 @@ impl DecideError {
     }
 }
 
-/// Run filter → priority → weighted_random → HMAC sign for every
-/// placement against an in-memory snapshot. Pure: takes nothing
-/// that can touch Postgres or HTTP and returns nothing that
-/// requires them. The handler wraps this with auth, snapshot
-/// lookup, force-gate audit, and event drain; benchmarks call it
-/// directly.
-///
-/// `force_active` is the *result* of the three-control gate, not
-/// a request flag — the caller decides whether the override path
-/// runs. The pure function never reads global state and never
-/// writes to `audit_log`.
 pub fn decide_pure(
     project: &ProjectSnapshot,
     snapshot_version: i64,
@@ -274,10 +240,7 @@ pub fn decide_pure(
 
         let mut placement_out = Vec::with_capacity(picks.len());
         for c in &picks {
-            // `creative_id` is the real id when the ad carries a
-            // creative, else the `0` sentinel (matching the event
-            // layer's "0 = unattributed" convention). It is signed
-            // into the URL payload AND surfaced on the response.
+            // `0` marks an ad without a creative, as it does in `events_rollup`.
             let creative_id = c.ad.creative_id.unwrap_or(0);
             let nonce = mint_nonce(now_ms, c.ad.id);
             let payload = SignaturePayload {
@@ -288,18 +251,10 @@ pub fn decide_pure(
                 issued_at_secs: now_secs,
                 nonce,
             };
-            // click and impression URLs share one signature (the
-            // payload is identical); the `/e/c` vs `/e/i` path is
-            // what distinguishes the two events.
             let signed = hmac::sign(&payload, &project.hmac_secret);
             let click_url = format!("/e/c/{signed}");
             let impression_url = format!("/e/i/{signed}");
 
-            // Build the typed creative block from the snapshot. For
-            // `templated` creatives this renders the Liquid `body`
-            // against the freshly-signed URLs; a render failure
-            // no-fills this ad (skip both the push and the event)
-            // rather than failing the whole request.
             let creative = match c.ad.creative_id.and_then(|cid| project.creatives.get(&cid)) {
                 Some(sc) => {
                     let ctx = RenderCtx {
@@ -394,10 +349,6 @@ impl DecisionsApi {
         let pj = project_id.0;
         let req = body.0;
 
-        // Auth + project-existence check via the standard prologue.
-        // Reader is sufficient for /decisions (the auth section of
-        // AUTH.md "Endpoint -> minimum role" classifies decision
-        // calls as project-read for v0).
         let pool = match state.0.db.as_ref() {
             Some(p) => p,
             None => {
@@ -409,10 +360,6 @@ impl DecisionsApi {
             Err(e) => return forbid(e),
         };
 
-        // Pre-flight validation runs before the snapshot grab so
-        // an empty/oversized request fails fast without reading
-        // RAM-bound state. `decide_pure` re-validates defensively
-        // for callers that don't share this prologue (benches).
         if req.placements.is_empty() {
             return DecisionsResp::BadRequest(Json(err(
                 DecideError::PlacementsRequired.code(),
@@ -426,8 +373,6 @@ impl DecisionsApi {
             )));
         }
 
-        // Snapshot grab happens before the force-gate check so
-        // both reads work off the same point-in-time view.
         let snap = state.0.snapshot.read();
         let project = match snap.projects.get(&pj) {
             Some(p) => p,
@@ -439,12 +384,7 @@ impl DecisionsApi {
             }
         };
 
-        // Force-gate enforcement. Three project-side controls plus
-        // the global kill switch (`API.md` § 1). When any
-        // placement requests `force.*`, all four must pass; failure
-        // is `403 force_disabled` regardless of which control
-        // tripped (caller debugging info would just leak the gate's
-        // state).
+        // The 403 doesn't say which control failed, because that would leak the gate's state.
         let force_active = req.placements.iter().any(|p| p.force.is_some());
         if force_active
             && !force_permitted(
@@ -459,11 +399,6 @@ impl DecisionsApi {
             )));
         }
 
-        // When force is honored, write a single `force.honored`
-        // audit row covering the request before computing picks.
-        // The row carries a SHA-256 of the canonical request body
-        // so we never persist secret material; the actor and the
-        // optional `force_reason` round-trip through the row.
         if force_active {
             if let Err(resp) = audit_force_honored(&mut tx, &principal, &pj, &req).await {
                 return resp;
@@ -476,8 +411,6 @@ impl DecisionsApi {
                 )));
             }
         } else {
-            // Fast path: drop the prologue's tx; nothing else
-            // needs the connection.
             drop(tx);
         }
 
@@ -496,9 +429,6 @@ impl DecisionsApi {
             }
         };
 
-        // Drain events into the channel after the response is
-        // fully composed. Saturation fails fast at `503` per
-        // `API.md` § 4 / `REQUIREMENTS.md` § 7.6.
         if let Some(sender) = state.0.events.as_ref() {
             if let Err(SendError::ChannelSaturated | SendError::FlusherDown) =
                 drain_to_sender(sender, outcome.events)
@@ -514,16 +444,10 @@ impl DecisionsApi {
     }
 }
 
-/// Three-control + kill-switch gate from `API.md` § 1.
-/// Returns `Ok(())` only when every control passes; otherwise
-/// `Err(())` so the caller emits `403 force_disabled`.
 fn force_permitted(principal: &Principal, project: &ProjectSnapshot, global_enabled: bool) -> bool {
-    // "Project Admin or higher." `Role::Admin` is the v0 mapping.
     global_enabled && project.allow_force_decision && principal.has_role_at_least(Role::Admin)
 }
 
-/// Persist a `force.honored` audit row inside the prologue's
-/// open transaction.
 async fn audit_force_honored(
     tx: &mut Transaction<'_, Postgres>,
     principal: &Principal,
@@ -561,11 +485,6 @@ async fn audit_force_honored(
     Ok(())
 }
 
-/// Look up `ad_id` in the snapshot and synthesize a candidate
-/// pointing at it. Returns `None` if the ad isn't in the
-/// snapshot at all (caller treats that as "no eligible ad" and
-/// returns an empty placement, which preserves the contract for
-/// stale `force.adId` callers).
 fn forced_candidate(project: &ProjectSnapshot, ad_id: i64) -> Option<Candidate<'_>> {
     let ad = project.ads.iter().find(|a| a.id == ad_id)?;
     let flight = project.flights.iter().find(|f| f.id == ad.flight_id)?;
@@ -582,15 +501,6 @@ enum CreativeError {
     Render(#[from] rendering::RenderError),
 }
 
-/// Turn a snapshot creative into the typed decision-response
-/// `creative` block. Pure for `image`/`html`/`native`; for
-/// `templated` it renders the Liquid `source` against the
-/// creative's `values` plus `ctx` and returns the rendered HTML in
-/// `body`. Returns `Err` only when a `templated` creative fails to
-/// render (missing source, parse/render error, output over cap) —
-/// the caller no-fills that ad. An unknown `kind` is also an error
-/// (the DB CHECK constraint makes it unreachable, but no-filling is
-/// the safe failure mode).
 fn build_decision_creative(
     c: &SnapshotCreative,
     ctx: RenderCtx<'_>,
@@ -638,7 +548,6 @@ struct EventSource<'a> {
     context: Option<&'a DecisionContext>,
 }
 
-/// Build a Decision event row for the COPY flusher.
 fn decision_event(
     source: &EventSource<'_>,
     placement: &DecisionPlacement,
@@ -648,10 +557,8 @@ fn decision_event(
 ) -> events::Event {
     let context = source.context;
     let zone_id = placement.zone_ids.as_ref().and_then(|z| z.first().copied());
-    // Decision rows are not deduppable via the HMAC dedup_key
-    // (Decisions aren't signed URLs); the events_raw uniqueness
-    // on `(project_id, kind, dedup_key, ts)` accepts NULL for
-    // dedup_key, so leaving it `None` skips dedup as intended.
+    // A NULL `dedup_key` skips the uniqueness check, because a decision has no signed URL to
+    // deduplicate on.
     events::Event {
         ts_ms: source.now_ms,
         org_id: source.principal.org_id.clone(),
@@ -661,9 +568,6 @@ fn decision_event(
         site_id: Some(site_id),
         zone_id,
         ad_id: Some(cand.ad.id),
-        // Carry the ad's creative_id so the rollup can group by it
-        // (`events_rollup` keys on creative_id). `None` for ads with
-        // no creative attached.
         creative_id: cand.ad.creative_id,
         flight_id: Some(cand.flight.id),
         campaign_id: Some(cand.flight.campaign_id),
@@ -679,8 +583,6 @@ fn decision_event(
     }
 }
 
-/// Send each event into the bounded channel; bubble up the
-/// first saturation as `Err(())`.
 fn drain_to_sender(sender: &EventSender, batch: Vec<events::Event>) -> Result<(), SendError> {
     batch
         .into_iter()
@@ -688,8 +590,6 @@ fn drain_to_sender(sender: &EventSender, batch: Vec<events::Event>) -> Result<()
 }
 
 fn referrer_host(referrer: &str) -> Option<String> {
-    // Tiny URL-host extractor — pulls the host between "://" and
-    // the next "/" or "?". Avoids pulling in `url` for one field.
     let after_scheme = referrer
         .split_once("://")
         .map(|(_, r)| r)
@@ -718,10 +618,6 @@ fn build_block(req: &Option<DecisionBlock>) -> BlockSet {
     }
 }
 
-/// Resolve `siteId`/`siteUrl`/`siteExternalId` to a numeric site
-/// id from the snapshot. Returns `None` when no site matches —
-/// the handler treats that as "no eligible ad" (empty array) per
-/// `API.md` § 1, rather than an error.
 fn resolve_site(project: &crate::snapshot::ProjectSnapshot, p: &DecisionPlacement) -> Option<i64> {
     if let Some(id) = p.site_id {
         return project.sites.iter().find(|s| s.id == id).map(|s| s.id);
@@ -733,8 +629,8 @@ fn resolve_site(project: &crate::snapshot::ProjectSnapshot, p: &DecisionPlacemen
             .find(|s| &s.url == url || s.aliases.iter().any(|a| a == url))
             .map(|s| s.id);
     }
-    // siteExternalId resolution happens on the admin path; the
-    // snapshot doesn't carry external_id today (3.18 follow-up).
+    // The snapshot doesn't carry `external_id`, so a request that names only `siteExternalId`
+    // never matches a site.
     None
 }
 
@@ -745,10 +641,6 @@ fn epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Per-placement selection seed: stable-but-not-cryptographic
-/// hash of the placement id + the millisecond clock. Good enough
-/// for "different placements get different randomness in the
-/// same request"; the seed itself is never user-visible.
 fn selection_seed(placement_id: &str, now_ms: i64) -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -763,16 +655,6 @@ fn mint_nonce(now_ms: i64, ad_id: i64) -> [u8; 8] {
     out.copy_from_slice(&combined.to_be_bytes());
     out
 }
-
-// ----------------------------------------------------------------
-// Phase 3.19 — Decision explainer.
-//
-// `POST /v1/projects/{projectId}/decisions:explain` accepts the
-// same request body as `:decisions` and returns the same
-// `decisions` payload plus a per-placement `explanation` block
-// listing every candidate ad and the rules that were applied.
-// No event is recorded; impression / click URLs returned are
-// dummy placeholders. Same auth as `decisions`.
 
 #[derive(Object, serde::Serialize, serde::Deserialize)]
 pub struct ExplainEvaluation {
@@ -872,11 +754,8 @@ impl ExplainApi {
             )));
         }
 
-        // Same force gate as `:decisions`. The explainer doesn't
-        // emit events or audit rows (it's read-only debug), but
-        // the gate is a safety property — silently letting the
-        // explainer reveal "what would force.* return?" without
-        // the controls would defeat the role check.
+        // The explainer obeys the same gate, or it would show what `force.*` returns without
+        // passing the controls.
         let force_active = req.placements.iter().any(|p| p.force.is_some());
         if force_active
             && !force_permitted(
@@ -899,7 +778,6 @@ impl ExplainApi {
         for placement in &req.placements {
             let mut candidates_out: Vec<ExplainCandidate> = Vec::new();
             let resolved = resolve_site(project, placement);
-            // Walk every ad in the snapshot; classify each rule.
             for ad in &project.ads {
                 let Some(flight) = project.flights.iter().find(|f| f.id == ad.flight_id) else {
                     continue;
@@ -1010,8 +888,6 @@ impl ExplainApi {
                 });
             }
 
-            // Now run the actual selection so the explanation
-            // matches what /decisions would have done.
             if let Some(s) = resolved {
                 if !placement.ad_types.is_empty() {
                     let count = placement.count.unwrap_or(1).clamp(1, 10) as u32;
@@ -1038,7 +914,6 @@ impl ExplainApi {
                     }
                     let selected_ad = picks.first().map(|c| c.ad.id);
                     let tier = top.first().map(|c| c.flight.priority_tier);
-                    // Mark the selected ad in the explanation.
                     if let Some(sel) = selected_ad {
                         for c in candidates_out.iter_mut() {
                             if c.ad_id == sel {
@@ -1060,14 +935,7 @@ impl ExplainApi {
                             advertiser_id: c.flight.advertiser_id,
                             priority_id: c.flight.priority_tier as i64,
                             site_id: s,
-                            // Per spec: explainer URLs are
-                            // dummy placeholders, marked as such
-                            // so callers don't accidentally serve
-                            // them. The explainer is a read-only
-                            // debug surface — it doesn't render the
-                            // creative block (the dummy URLs would
-                            // make a rendered body misleading), so
-                            // `creative` is left null here.
+                            // The URLs are dummies, so an explanation can't be served as an ad.
                             click_url: "/e/c/__explain_dummy__".into(),
                             impression_url: "/e/i/__explain_dummy__".into(),
                             creative: None,
@@ -1138,11 +1006,8 @@ mod tests {
         let p_closed = project_with(false);
 
         assert!(force_permitted(&admin, &p_open, true));
-        // Global kill switch off → reject.
         assert!(!force_permitted(&admin, &p_open, false));
-        // Per-project flag off → reject.
         assert!(!force_permitted(&admin, &p_closed, true));
-        // Role too low → reject.
         assert!(!force_permitted(&editor, &p_open, true));
     }
 
@@ -1184,7 +1049,6 @@ mod tests {
             referrer_host("http://example.com"),
             Some("example.com".into())
         );
-        // Already host-only
         assert_eq!(referrer_host("acme.test/x"), Some("acme.test".into()));
         assert_eq!(referrer_host(""), None);
     }

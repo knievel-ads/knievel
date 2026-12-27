@@ -472,9 +472,9 @@ identical source on identical rustc. That's what lets
 
 ## 9. Chaos / Degraded-Mode Suite
 
-There is **no executable chaos suite today**. Nine top-level
-`tests/chaos_*.rs` files document the intended degraded-mode scenarios, but
-each contains one ignored skeleton and `tests/chaos/` has no injection harness.
+There is **no executable chaos suite today**. `tests/chaos/README.md` describes
+nine intended degraded-mode scenarios, but each `tests/chaos_*.rs` file contains
+one ignored skeleton and `tests/chaos/` has no injection harness.
 CI and nightly intentionally select none of them.
 
 `cargo xtask test-shape` accepts `chaos_*` only as a deferred class and fails if

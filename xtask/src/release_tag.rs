@@ -1,11 +1,3 @@
-//! Release preparation workflow.
-//!
-//! `cargo xtask release-tag X.Y.Z` creates (or resumes) the local branch
-//! `release/vX.Y.Z`, runs gates, updates release metadata, and optionally makes
-//! a local commit with `--commit`. Despite the historical command name, it
-//! never creates a tag and never pushes. The operator reviews a PR, merges it
-//! through protected `main`, and only then creates the tag from the merged SHA.
-
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};

@@ -12,7 +12,8 @@ concurrency:
   group: nightly-${{ github.workflow }}
   cancel-in-progress: false
 
-# This workflow currently covers only browser and bundle checks. The nine
+# This workflow currently covers only browser and bundle checks and the macOS
+# CLI build, which waits here because GitHub can run out of macOS runners. The nine
 # chaos_* files are ignored skeletons with no fault-injection harness, so this
 # workflow deliberately makes no chaos, fuzz, benchmark, or Postgres-matrix
 # coverage claim.
@@ -51,3 +52,27 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/node-setup
       - run: pnpm --dir web/admin size
+
+  macos-smoke:
+    name: macOS Apple Silicon CLI smoke
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          shared-key: knievel-macos-smoke
+      - name: Build and inspect CLI
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cargo build --release --locked --bin knievel-cli
+          version=$(awk -F '"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+          test "$(target/release/knievel-cli --version)" = "knievel-cli $version"
+          minos=$(otool -l target/release/knievel-cli | awk '/minos/{print $2; exit}')
+          test "$minos" = '11.0'

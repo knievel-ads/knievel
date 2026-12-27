@@ -49,7 +49,9 @@ review material; no workflow parses PR checkboxes today.
 
 - [ ] `CI result` covers formatting/clippy, unit, Postgres 16 integration/API,
       xtask linters, OpenAPI, docs, UI, Helm, gem/image smoke, four acceptance
-      shards, Rust 1.94.1, and the non-publishing Apple Silicon smoke.
+      shards, Rust 1.94.1, and the dependency policy.
+- [ ] A manual run of `nightly.yml` on the release branch is green. It holds the
+      non-publishing Apple Silicon build.
 - [ ] The observed acceptance inventory is understood: seven active tests and
       23 ignored scenarios. Green CI does not imply those ignored bodies ran.
 - [ ] The nine `chaos_*` files remain deferred skeletons; nightly claims no

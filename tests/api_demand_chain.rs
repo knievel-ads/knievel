@@ -6,9 +6,9 @@
 //!
 //! Skipped when `DATABASE_URL` is not set.
 
-use anyhow::Result;
 use poem::test::TestClient;
 use poem::EndpointExt;
+use testlib::Result;
 
 struct Fixture {
     db: testlib::db::EphemeralDb,

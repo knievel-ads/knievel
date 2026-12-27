@@ -17,7 +17,6 @@
 
 use poem_openapi::Object;
 use sqlx::{Postgres, Transaction};
-use std::future::Future;
 
 /// One per-row failure within a `:batchUpsert`. `index` is the
 /// position of the offending row in the request array (0-based).
@@ -59,26 +58,6 @@ impl BatchErrorEnvelope {
     }
 }
 
-/// Classify a Postgres error string into the canonical
-/// `details[].code` enum from `API.md`. **Deprecated** — substring
-/// matching is fragile across Postgres versions and locales. New
-/// code should call `crate::sql::classify_pg_error(&sqlx_err)` and
-/// invoke `.as_batch_detail()` on the returned `PgErrorKind`. This
-/// shim is kept for `:batchUpsert` callers that haven't migrated
-/// yet (Phase 3.14 macro extraction will close the gap).
-pub fn classify_pg_error(msg: &str) -> (&'static str, Option<&'static str>) {
-    if msg.contains("foreign key") {
-        ("fk_not_found", Some("foreign key reference does not exist"))
-    } else if msg.contains("duplicate key") || msg.contains("unique constraint") {
-        (
-            "unique_violation",
-            Some("unique constraint violated for this row"),
-        )
-    } else {
-        ("validation_failed", None)
-    }
-}
-
 /// Run a per-row closure under its own SAVEPOINT so a row failure
 /// rolls back only that row and the outer transaction can keep
 /// going. This is the substrate for the per-row diagnostic shape
@@ -106,13 +85,7 @@ pub async fn run_batch_with_savepoints<R, T, F>(
     mut per_row: F,
 ) -> Vec<Result<T, sqlx::Error>>
 where
-    F: for<'a, 'b> FnMut(
-        &'a mut Transaction<'b, Postgres>,
-        usize,
-        &'a R,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<T, sqlx::Error>> + Send + 'a>,
-    >,
+    F: AsyncFnMut(&mut Transaction<'_, Postgres>, usize, &R) -> Result<T, sqlx::Error>,
 {
     let mut out: Vec<Result<T, sqlx::Error>> = Vec::with_capacity(rows.len());
     for (idx, row) in rows.iter().enumerate() {

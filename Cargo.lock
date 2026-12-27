@@ -1716,9 +1716,7 @@ dependencies = [
 name = "knievel"
 version = "0.1.31"
 dependencies = [
- "anyhow",
  "argon2",
- "async-trait",
  "base64",
  "clap",
  "criterion",
@@ -1740,6 +1738,7 @@ dependencies = [
  "sqlx",
  "testcontainers",
  "testlib",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3658,8 +3657,8 @@ dependencies = [
 name = "testlib"
 version = "0.1.31"
 dependencies = [
- "anyhow",
  "sqlx",
+ "thiserror",
  "tokio",
  "uuid",
 ]
@@ -4796,7 +4795,6 @@ dependencies = [
 name = "xtask"
 version = "0.1.31"
 dependencies = [
- "anyhow",
  "clap",
  "knievel",
  "regex",
@@ -4804,6 +4802,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "syn",
+ "thiserror",
  "toml",
  "walkdir",
 ]

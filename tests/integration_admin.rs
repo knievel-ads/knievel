@@ -6,8 +6,8 @@
 //! Skipped (with a warning) when `DATABASE_URL` is not set; CI's
 //! Postgres service container provides this.
 
-use anyhow::Result;
 use knievel::cli::admin::{create_org, CreateOrgArgs};
+use testlib::Result;
 
 #[tokio::test]
 async fn admin_create_org_provisions_tenant_without_demo_fixture() -> Result<()> {

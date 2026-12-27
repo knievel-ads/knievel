@@ -20,7 +20,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
+use crate::error::XtaskError;
 use walkdir::WalkDir;
 
 const SKIP_DIRS: &[&str] = &[
@@ -32,7 +32,7 @@ const SKIP_DIRS: &[&str] = &[
     "vendor",
 ];
 
-pub fn run() -> Result<()> {
+pub fn run() -> Result<(), XtaskError> {
     let mut blocks_checked = 0_usize;
     let mut blocks_skipped = 0_usize;
     let mut errors: Vec<String> = Vec::new();
@@ -41,7 +41,7 @@ pub fn run() -> Result<()> {
         let name = e.file_name().to_string_lossy();
         !SKIP_DIRS.iter().any(|skip| *skip == name)
     }) {
-        let entry = entry?;
+        let entry = entry.map_err(|e| XtaskError::step("walking the repository", e))?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -49,8 +49,9 @@ pub fn run() -> Result<()> {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        let blocks = extract_fenced_blocks(path)
-            .with_context(|| format!("extracting fences from {}", path.display()))?;
+        let blocks = extract_fenced_blocks(path).map_err(|e| {
+            XtaskError::step(format!("extracting fences from {}", path.display()), e)
+        })?;
         for block in blocks {
             if block.ignored {
                 blocks_skipped += 1;
@@ -98,7 +99,10 @@ pub fn run() -> Result<()> {
         for e in &errors {
             eprintln!("{e}");
         }
-        Err(anyhow!("{} doc-fence error(s)", errors.len()))
+        Err(XtaskError::Check(format!(
+            "{} doc-fence error(s)",
+            errors.len()
+        )))
     }
 }
 
@@ -119,8 +123,9 @@ struct FencedBlock {
 /// shapes. Doesn't handle nested fences (nobody nests
 /// triple-backticks inside triple-backticks); ignores indented
 /// fences (we author code blocks at column 0).
-fn extract_fenced_blocks(path: &Path) -> Result<Vec<FencedBlock>> {
-    let content = fs::read_to_string(path)?;
+fn extract_fenced_blocks(path: &Path) -> Result<Vec<FencedBlock>, XtaskError> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| XtaskError::step(format!("reading {}", path.display()), e))?;
     let mut blocks = Vec::new();
     let mut iter = content.lines().enumerate();
     while let Some((idx, line)) = iter.next() {
@@ -160,11 +165,11 @@ fn extract_fenced_blocks(path: &Path) -> Result<Vec<FencedBlock>> {
             body.push('\n');
         }
         if !closed {
-            return Err(anyhow!(
+            return Err(XtaskError::Check(format!(
                 "{}:{}: unclosed fenced code block",
                 path.display(),
                 start_line
-            ));
+            )));
         }
         blocks.push(FencedBlock {
             lang,

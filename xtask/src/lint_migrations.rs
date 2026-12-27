@@ -12,18 +12,19 @@
 //!
 //! Tests in `xtask/tests/fixtures/migrations/` per `TESTING.md` § 10.1.
 
-use anyhow::{anyhow, Result};
+use crate::error::XtaskError;
 use regex::Regex;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub fn run(path: PathBuf) -> Result<()> {
+pub fn run(path: PathBuf) -> Result<(), XtaskError> {
     let files = collect_sql_files(&path)?;
     let mut violations = Vec::new();
     for file in &files {
-        let content = fs::read_to_string(file)?;
-        violations.extend(lint_file(file, &content));
+        let content = fs::read_to_string(file)
+            .map_err(|e| XtaskError::step(format!("reading {}", file.display()), e))?;
+        violations.extend(lint_file(file, &content)?);
     }
     if violations.is_empty() {
         println!(
@@ -36,10 +37,10 @@ pub fn run(path: PathBuf) -> Result<()> {
         for v in &violations {
             eprintln!("{v}");
         }
-        Err(anyhow!(
+        Err(XtaskError::Check(format!(
             "{} migration linting violation(s)",
             violations.len()
-        ))
+        )))
     }
 }
 
@@ -74,13 +75,17 @@ fn strip_sql_comments(sql: &str) -> String {
     out
 }
 
-fn collect_sql_files(path: &Path) -> Result<Vec<PathBuf>> {
+fn collect_sql_files(path: &Path) -> Result<Vec<PathBuf>, XtaskError> {
     if !path.exists() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for entry in fs::read_dir(path)? {
-        let p = entry?.path();
+    for entry in fs::read_dir(path)
+        .map_err(|e| XtaskError::step(format!("reading {}", path.display()), e))?
+    {
+        let p = entry
+            .map_err(|e| XtaskError::step(format!("reading {}", path.display()), e))?
+            .path();
         if p.extension().is_some_and(|e| e == "sql") {
             out.push(p);
         }
@@ -89,7 +94,7 @@ fn collect_sql_files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-pub(crate) fn lint_file(file: &Path, content: &str) -> Vec<String> {
+pub(crate) fn lint_file(file: &Path, content: &str) -> Result<Vec<String>, regex::Error> {
     let mut v = Vec::new();
     let f = file.display();
     // Strip SQL comments first; otherwise prose like
@@ -99,7 +104,7 @@ pub(crate) fn lint_file(file: &Path, content: &str) -> Vec<String> {
     let content = content.as_str();
 
     // Rule 1: DISABLE ROW LEVEL SECURITY rejected unconditionally.
-    let disable = Regex::new(r"(?i)disable\s+row\s+level\s+security").unwrap();
+    let disable = Regex::new(r"(?i)disable\s+row\s+level\s+security")?;
     if disable.is_match(content) {
         v.push(format!(
             "{f}: rule 1 — DISABLE ROW LEVEL SECURITY is rejected"
@@ -107,7 +112,7 @@ pub(crate) fn lint_file(file: &Path, content: &str) -> Vec<String> {
     }
 
     // Rule 2: NO FORCE ROW LEVEL SECURITY rejected unconditionally.
-    let no_force = Regex::new(r"(?i)no\s+force\s+row\s+level\s+security").unwrap();
+    let no_force = Regex::new(r"(?i)no\s+force\s+row\s+level\s+security")?;
     if no_force.is_match(content) {
         v.push(format!(
             "{f}: rule 2 — NO FORCE ROW LEVEL SECURITY is rejected"
@@ -116,20 +121,21 @@ pub(crate) fn lint_file(file: &Path, content: &str) -> Vec<String> {
 
     // Rule 3: every CREATE TABLE in the knievel schema must have a
     // paired ENABLE ROW LEVEL SECURITY in the same file.
-    let in_knievel_searchpath = Regex::new(r"(?i)set\s+search_path\s+to\s+knievel\b")
-        .unwrap()
-        .is_match(content);
+    let in_knievel_searchpath =
+        Regex::new(r"(?i)set\s+search_path\s+to\s+knievel\b")?.is_match(content);
 
     let create_table =
-        Regex::new(r"(?i)create\s+table(?:\s+if\s+not\s+exists)?\s+(?:(\w+)\.)?(\w+)").unwrap();
+        Regex::new(r"(?i)create\s+table(?:\s+if\s+not\s+exists)?\s+(?:(\w+)\.)?(\w+)")?;
     let enable_rls =
-        Regex::new(r"(?i)alter\s+table\s+(?:(\w+)\.)?(\w+)\s+enable\s+row\s+level\s+security")
-            .unwrap();
+        Regex::new(r"(?i)alter\s+table\s+(?:(\w+)\.)?(\w+)\s+enable\s+row\s+level\s+security")?;
 
     let mut tables_in_knievel: Vec<String> = Vec::new();
     for cap in create_table.captures_iter(content) {
         let schema = cap.get(1).map(|m| m.as_str().to_lowercase());
-        let name = cap.get(2).unwrap().as_str().to_lowercase();
+        let Some(name) = cap.get(2) else {
+            continue;
+        };
+        let name = name.as_str().to_lowercase();
         let is_knievel = match schema.as_deref() {
             Some("knievel") => true,
             None => in_knievel_searchpath,
@@ -142,7 +148,10 @@ pub(crate) fn lint_file(file: &Path, content: &str) -> Vec<String> {
 
     let mut tables_with_rls: HashSet<String> = HashSet::new();
     for cap in enable_rls.captures_iter(content) {
-        let name = cap.get(2).unwrap().as_str().to_lowercase();
+        let Some(name) = cap.get(2) else {
+            continue;
+        };
+        let name = name.as_str().to_lowercase();
         tables_with_rls.insert(name);
     }
 
@@ -171,7 +180,7 @@ pub(crate) fn lint_file(file: &Path, content: &str) -> Vec<String> {
     //   - a policy whose tenant binding lives in `WITH CHECK`
     //     rather than `USING` (insert-only policies) is also
     //     accepted.
-    let policy = Regex::new(r"(?is)create\s+policy[^;]*;").unwrap();
+    let policy = Regex::new(r"(?is)create\s+policy[^;]*;")?;
     for mat in policy.find_iter(content) {
         let block_lower = mat.as_str().to_lowercase();
         let bound =
@@ -185,7 +194,7 @@ pub(crate) fn lint_file(file: &Path, content: &str) -> Vec<String> {
         }
     }
 
-    v
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -200,7 +209,7 @@ mod tests {
     }
 
     fn lint(name: &str) -> Vec<String> {
-        lint_file(Path::new(name), &read_fixture(name))
+        lint_file(Path::new(name), &read_fixture(name)).unwrap()
     }
 
     #[test]
@@ -251,7 +260,7 @@ mod tests {
         assert!(!files.is_empty(), "expected at least one migration");
         for p in &files {
             let content = fs::read_to_string(p).unwrap();
-            let v = lint_file(p, &content);
+            let v = lint_file(p, &content).unwrap();
             assert!(v.is_empty(), "{} should be clean: {v:?}", p.display());
         }
     }

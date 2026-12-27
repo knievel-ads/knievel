@@ -18,12 +18,20 @@
 //! `idempotency::body_hash` so future tooling that joins the two
 //! tables can compare hashes directly.
 
-use anyhow::{Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 
 use crate::auth::Principal;
+use crate::error::DbError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuditError {
+    #[error("serializing audit payload")]
+    Serialize(#[source] serde_json::Error),
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
 
 /// Emit one `audit_log` row inside the caller's transaction. The
 /// caller owns the tx (they're typically committing it together
@@ -50,7 +58,7 @@ pub async fn emit<S: Serialize>(
     resource_kind: &str,
     resource_id: &str,
     payload: Option<&S>,
-) -> Result<()> {
+) -> Result<(), AuditError> {
     let payload_hash = match payload {
         Some(body) => Some(hash_payload(resource_kind, resource_id, body)?),
         None => None,
@@ -67,7 +75,7 @@ pub async fn emit<S: Serialize>(
     .bind(payload_hash)
     .execute(&mut **tx)
     .await
-    .context("audit_log insert")?;
+    .map_err(|e| DbError::during("audit_log insert", e))?;
     Ok(())
 }
 
@@ -78,8 +86,8 @@ pub fn hash_payload<S: Serialize>(
     resource_kind: &str,
     resource_id: &str,
     payload: &S,
-) -> Result<String> {
-    let body = serde_json::to_vec(payload).context("serializing audit payload")?;
+) -> Result<String, AuditError> {
+    let body = serde_json::to_vec(payload).map_err(AuditError::Serialize)?;
     let mut h = Sha256::new();
     h.update(resource_kind.as_bytes());
     h.update(b"\0");

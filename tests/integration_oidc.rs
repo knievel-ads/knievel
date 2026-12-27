@@ -45,7 +45,6 @@
 //! `db-integ` job picks this binary up via the
 //! `binary(/^integration/)` nextest filter.
 
-use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use poem::test::TestClient;
@@ -54,6 +53,7 @@ use std::time::{Duration, Instant};
 use testcontainers::core::{CopyDataSource, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, ImageExt};
+use testlib::Result;
 
 const KEYCLOAK_IMAGE: &str = "quay.io/keycloak/keycloak";
 // Pin a major. 25.x ships the modern Quarkus distribution and
@@ -89,7 +89,7 @@ async fn keycloak_minted_jwt_round_trips_through_whoami() -> Result<()> {
     // a browser.
     let jwt = mint_password_grant_token(&issuer, CLIENT_ID, TEST_USER, TEST_PASS, AUDIENCE)
         .await
-        .context("minting Keycloak access token")?;
+        .map_err(|e| format!("minting Keycloak access token: {e}"))?;
     eprintln!(
         "integration_oidc: minted jwt header={} (len={})",
         jwt.split('.').next().unwrap_or(""),
@@ -238,11 +238,14 @@ async fn start_keycloak() -> Result<KeycloakHandle> {
         )
         .with_startup_timeout(Duration::from_secs(120));
 
-    let container = image.start().await.context("starting Keycloak container")?;
+    let container = image
+        .start()
+        .await
+        .map_err(|e| format!("starting Keycloak container: {e}"))?;
     let host_port = container
         .get_host_port_ipv4(8080.tcp())
         .await
-        .context("resolving Keycloak host port")?;
+        .map_err(|e| format!("resolving Keycloak host port: {e}"))?;
     let issuer = format!("http://127.0.0.1:{host_port}/realms/{REALM_NAME}");
 
     // Belt-and-braces readiness check — poll the OIDC discovery
@@ -259,10 +262,11 @@ async fn start_keycloak() -> Result<KeycloakHandle> {
     let mut last_err: Option<String> = None;
     loop {
         if Instant::now() >= deadline {
-            bail!(
+            return Err(format!(
                 "Keycloak realm `{REALM_NAME}` not ready within 60s; last={:?}",
                 last_err
-            );
+            )
+            .into());
         }
         match http.get(&discovery).send().await {
             Ok(r) if r.status().is_success() => break,
@@ -304,19 +308,19 @@ async fn mint_password_grant_token(
         ])
         .send()
         .await
-        .context("POST token endpoint")?;
+        .map_err(|e| format!("POST token endpoint: {e}"))?;
 
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        bail!("token endpoint returned {status}: {text}");
+        return Err(format!("token endpoint returned {status}: {text}").into());
     }
     let body: serde_json::Value =
-        serde_json::from_str(&text).context("parsing token endpoint JSON")?;
+        serde_json::from_str(&text).map_err(|e| format!("parsing token endpoint JSON: {e}"))?;
     let token = body
         .get("access_token")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("token endpoint response missing access_token: {text}"))?;
+        .ok_or_else(|| format!("token endpoint response missing access_token: {text}"))?;
     Ok(token.to_string())
 }
 
@@ -399,6 +403,6 @@ fn mint_token_from_unrelated_key(issuer: &str, audience: &str) -> Result<String>
         }
     });
 
-    let token = encode(&header, &claims, &key).context("encoding forged JWT")?;
+    let token = encode(&header, &claims, &key).map_err(|e| format!("encoding forged JWT: {e}"))?;
     Ok(token)
 }

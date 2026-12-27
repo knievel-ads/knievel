@@ -35,7 +35,7 @@ fn bench_verify(c: &mut Criterion) {
 
     c.bench_function("hmac::verify hot (current secret)", |b| {
         b.iter(|| {
-            let _ = verify(black_box(&signed), &secret_now, None, NOW_SECS, TTL_SECS);
+            black_box(verify(black_box(&signed), &secret_now, None, NOW_SECS, TTL_SECS).is_ok());
         });
     });
 
@@ -43,12 +43,15 @@ fn bench_verify(c: &mut Criterion) {
         // Sign with the previous secret to force the fallback path.
         let signed_prev = sign(&payload(), &secret_prev);
         b.iter(|| {
-            let _ = verify(
-                black_box(&signed_prev),
-                &secret_now,
-                Some(&secret_prev),
-                NOW_SECS,
-                TTL_SECS,
+            black_box(
+                verify(
+                    black_box(&signed_prev),
+                    &secret_now,
+                    Some(&secret_prev),
+                    NOW_SECS,
+                    TTL_SECS,
+                )
+                .is_ok(),
             );
         });
     });

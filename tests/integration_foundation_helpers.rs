@@ -16,11 +16,11 @@
 //! Skipped when `DATABASE_URL` is unset; CI runs against the
 //! service container.
 
-use anyhow::Result;
 use knievel::auth::{Principal, Role, Scope, TokenType};
 use knievel::sql::{classify_pg_error, PgErrorKind};
 use sqlx::PgPool;
 use testlib::tenant::begin_bound;
+use testlib::Result;
 
 fn skip_if_no_db() -> bool {
     if std::env::var("DATABASE_URL").is_err() {
@@ -78,7 +78,7 @@ async fn classify_pg_error_recognizes_unique_violation() -> Result<()> {
         "PK collision is NOT external_id_conflict (constraint = {:?})",
         kind.constraint()
     );
-    let _ = tx.rollback().await;
+    tx.rollback().await?;
 
     testlib::db::ephemeral_drop(db).await?;
     Ok(())
@@ -116,7 +116,7 @@ async fn classify_pg_error_recognizes_external_id_collision() -> Result<()> {
         "constraint name should contain 'external_id', got {:?}",
         kind.constraint()
     );
-    let _ = tx.rollback().await;
+    tx.rollback().await?;
 
     testlib::db::ephemeral_drop(db).await?;
     Ok(())
@@ -140,7 +140,7 @@ async fn open_org_tx_happy_path_binds_org_guc() -> Result<()> {
         .fetch_one(&mut *tx)
         .await?;
     assert_eq!(bound, "org_a", "knievel.org_id GUC must be bound");
-    let _ = tx.rollback().await;
+    tx.rollback().await?;
 
     testlib::db::ephemeral_drop(db).await?;
     Ok(())
@@ -306,9 +306,9 @@ async fn run_batch_with_savepoints_isolates_row_failures() -> Result<()> {
         ("ok-2", "third"),
         ("ok-3", "fourth"),
     ];
-    let outcomes = knievel::batch::run_batch_with_savepoints(&mut tx, &rows, |tx, _idx, row| {
-        let (ext, name) = *row;
-        Box::pin(async move {
+    let outcomes =
+        knievel::batch::run_batch_with_savepoints(&mut tx, &rows, async |tx, _idx, row| {
+            let (ext, name) = *row;
             sqlx::query(
                 "INSERT INTO knievel.advertisers (org_id, project_id, external_id, name, is_active)
                  VALUES ('org_a', 'pj_a', $1, $2, true)",
@@ -319,8 +319,7 @@ async fn run_batch_with_savepoints_isolates_row_failures() -> Result<()> {
             .await
             .map(|_| ())
         })
-    })
-    .await;
+        .await;
     tx.commit().await?;
 
     assert_eq!(outcomes.len(), 4);

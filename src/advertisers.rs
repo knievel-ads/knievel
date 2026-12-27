@@ -17,7 +17,7 @@ use poem_openapi::{
 use crate::api_tags::ApiTags;
 use crate::auth::security::BearerAuth;
 use crate::auth::Role;
-use crate::batch::{classify_pg_error, BatchErrorDetail, BatchErrorEnvelope};
+use crate::batch::{BatchErrorDetail, BatchErrorEnvelope};
 use crate::handlers::{open_project_tx, AuthzError};
 use crate::orgs::{ErrorBody, ErrorEnvelope};
 use crate::state::AppState;
@@ -457,8 +457,7 @@ impl AdvertisersApi {
             match result {
                 Ok(adv) => out.push(adv),
                 Err(e) => {
-                    let m = format!("{e}");
-                    let (code, default_msg) = classify_pg_error(&m);
+                    let (code, default_msg) = crate::sql::classify_pg_error(&e).as_batch_detail();
                     details.push(BatchErrorDetail {
                         index: idx as i32,
                         field: None,
@@ -474,7 +473,7 @@ impl AdvertisersApi {
         }
         if !details.is_empty() {
             // Roll back the aborted transaction explicitly.
-            let _ = tx.rollback().await;
+            crate::db::rollback(tx).await;
             return BatchUpsertAdvertisersResp::PartialFailure(Json(
                 BatchErrorEnvelope::partial_failure(total, details),
             ));

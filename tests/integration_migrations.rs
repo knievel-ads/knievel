@@ -8,7 +8,7 @@
 //! contributor without a Postgres handy can still run
 //! `cargo nextest run` for the unit tier.
 
-use anyhow::Result;
+use testlib::Result;
 
 #[tokio::test]
 async fn migrations_apply_and_config_version_increments() -> Result<()> {

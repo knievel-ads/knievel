@@ -11,7 +11,6 @@
 // variant carrying `Json<Flight>` is large compared to the
 // error-envelope variants. Boxing for one allocation per
 // response isn't worth obscuring the typed handler return.
-#![allow(clippy::large_enum_variant)]
 
 use poem::web::Data;
 use poem_openapi::{
@@ -23,7 +22,7 @@ use poem_openapi::{
 use crate::api_tags::ApiTags;
 use crate::auth::security::BearerAuth;
 use crate::auth::Role;
-use crate::batch::{classify_pg_error, BatchErrorDetail, BatchErrorEnvelope};
+use crate::batch::{BatchErrorDetail, BatchErrorEnvelope};
 use crate::handlers::{open_project_tx, AuthzError};
 use crate::orgs::{ErrorBody, ErrorEnvelope};
 use crate::state::AppState;
@@ -120,6 +119,10 @@ const COLS: &str = r#"
 "#;
 
 #[derive(ApiResponse)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one response is built per request, and a box would hide its typed body"
+)]
 pub enum CreateResp {
     #[oai(status = 201)]
     Created(Json<Flight>),
@@ -148,6 +151,10 @@ pub enum ListResp {
 }
 
 #[derive(ApiResponse)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one response is built per request, and a box would hide its typed body"
+)]
 pub enum GetResp {
     #[oai(status = 200)]
     Ok(Json<Flight>),
@@ -160,6 +167,10 @@ pub enum GetResp {
 }
 
 #[derive(ApiResponse)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one response is built per request, and a box would hide its typed body"
+)]
 pub enum UpdateResp {
     #[oai(status = 200)]
     Ok(Json<Flight>),
@@ -533,8 +544,7 @@ impl FlightsApi {
             match r {
                 Ok(f) => out.push(f),
                 Err(e) => {
-                    let m = format!("{e}");
-                    let (code, msg) = classify_pg_error(&m);
+                    let (code, msg) = crate::sql::classify_pg_error(&e).as_batch_detail();
                     details.push(BatchErrorDetail {
                         index: idx as i32,
                         field: if code == "fk_not_found" {
@@ -550,7 +560,7 @@ impl FlightsApi {
             }
         }
         if !details.is_empty() {
-            let _ = tx.rollback().await;
+            crate::db::rollback(tx).await;
             return BatchResp::PartialFailure(Json(BatchErrorEnvelope::partial_failure(
                 total, details,
             )));

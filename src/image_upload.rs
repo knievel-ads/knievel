@@ -7,8 +7,6 @@
 //!
 //! Spec refs: `REQUIREMENTS.md` § 7.9, `API.md` § 3.5.
 
-#![allow(dead_code)]
-
 /// Maximum allowed payload size in bytes (40 MB per spec).
 pub const MAX_BYTES: usize = 40 * 1024 * 1024;
 
@@ -87,35 +85,28 @@ impl UploadError {
     }
 }
 
-/// Storage backend trait. v0 ships an in-memory adapter for
-/// tests; S3 / MinIO / GCS adapters live behind the same trait.
-/// `put` returns the URL the caller should serialize back as
-/// `imageUrl`.
-#[async_trait::async_trait]
-pub trait ImageStore: Send + Sync {
-    async fn put(&self, key: &str, mime: &str, bytes: &[u8]) -> anyhow::Result<String>;
-}
-
 /// In-memory adapter. Useful for unit and integration tests
 /// without an S3 dependency.
 pub struct InMemoryStore {
-    objects: tokio::sync::Mutex<std::collections::HashMap<String, (String, Vec<u8>)>>,
+    objects: std::sync::Mutex<std::collections::HashMap<String, (String, Vec<u8>)>>,
 }
 
 impl Default for InMemoryStore {
     fn default() -> Self {
         Self {
-            objects: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            objects: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
 
-#[async_trait::async_trait]
-impl ImageStore for InMemoryStore {
-    async fn put(&self, key: &str, mime: &str, bytes: &[u8]) -> anyhow::Result<String> {
-        let mut g = self.objects.lock().await;
+impl InMemoryStore {
+    pub fn put(&self, key: &str, mime: &str, bytes: &[u8]) -> String {
+        let mut g = self
+            .objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.insert(key.into(), (mime.into(), bytes.to_vec()));
-        Ok(format!("memory://{key}"))
+        format!("memory://{key}")
     }
 }
 
@@ -231,10 +222,10 @@ mod tests {
         assert_eq!(k, "projects/pj_a/creatives/42/u1.png");
     }
 
-    #[tokio::test]
-    async fn in_memory_store_put_round_trip() {
+    #[test]
+    fn in_memory_store_put_round_trip() {
         let s = InMemoryStore::default();
-        let url = s.put("k1", "image/png", b"data").await.unwrap();
+        let url = s.put("k1", "image/png", b"data");
         assert_eq!(url, "memory://k1");
     }
 

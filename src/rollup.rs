@@ -9,13 +9,11 @@
 //! Spec refs: `REQUIREMENTS.md` § 7.3,
 //! `REPORTING.md` "Schema for Reporters."
 
-#![allow(dead_code)]
-
 use std::time::Duration;
 
-use anyhow::{Context, Result};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+use crate::error::DbError;
 use crate::leader::LeaderHandle;
 
 /// Each tick: compute the hour just before the previous hour
@@ -46,7 +44,7 @@ const COLD_START_GAP_SECS: i64 = 60 * 24 * 3600;
 /// `SET LOCAL` keeps the role transaction-scoped so it can't leak
 /// onto a request-serving connection. Each hour commits in its own
 /// transaction, so a long catch-up makes incremental progress.
-pub async fn run_once(pool: &PgPool) -> Result<i64> {
+pub async fn run_once(pool: &PgPool) -> Result<i64, DbError> {
     let mut wm = read_watermark(pool).await?;
 
     // Aggregate hours (wm, target] one at a time. `target` is the
@@ -86,8 +84,11 @@ pub async fn run_once(pool: &PgPool) -> Result<i64> {
 }
 
 /// Read the watermark (epoch secs) under the loader role.
-async fn read_watermark(pool: &PgPool) -> Result<i64> {
-    let mut tx = pool.begin().await.context("rollup watermark-read begin")?;
+async fn read_watermark(pool: &PgPool) -> Result<i64, DbError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| DbError::during("rollup watermark-read begin", e))?;
     set_loader_role(&mut tx).await?;
     let row = sqlx::query(
         "SELECT extract(epoch from watermark)::bigint AS w \
@@ -95,17 +96,22 @@ async fn read_watermark(pool: &PgPool) -> Result<i64> {
     )
     .fetch_one(&mut *tx)
     .await
-    .context("read watermark")?;
+    .map_err(|e| DbError::during("read watermark", e))?;
     let wm: i64 = row.try_get("w").unwrap_or(0);
-    tx.commit().await.context("rollup watermark-read commit")?;
+    tx.commit()
+        .await
+        .map_err(|e| DbError::during("rollup watermark-read commit", e))?;
     Ok(wm)
 }
 
 /// The hour (epoch secs) containing the earliest raw event, or
 /// `None` when `events_raw` is empty. Read under the loader role so
 /// it spans every tenant.
-async fn earliest_event_hour(pool: &PgPool) -> Result<Option<i64>> {
-    let mut tx = pool.begin().await.context("rollup earliest-event begin")?;
+async fn earliest_event_hour(pool: &PgPool) -> Result<Option<i64>, DbError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| DbError::during("rollup earliest-event begin", e))?;
     set_loader_role(&mut tx).await?;
     let row = sqlx::query(
         "SELECT extract(epoch from date_trunc('hour', min(ts)))::bigint AS h \
@@ -113,18 +119,22 @@ async fn earliest_event_hour(pool: &PgPool) -> Result<Option<i64>> {
     )
     .fetch_one(&mut *tx)
     .await
-    .context("read earliest event hour")?;
-    let h: Option<i64> = row.try_get("h")?;
-    tx.commit().await.context("rollup earliest-event commit")?;
+    .map_err(|e| DbError::during("read earliest event hour", e))?;
+    let h: Option<i64> = row
+        .try_get("h")
+        .map_err(|e| DbError::during("read earliest event hour", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| DbError::during("rollup earliest-event commit", e))?;
     Ok(h)
 }
 
 /// Force the watermark to `to_secs` (cold-start fast-forward).
-async fn advance_watermark_to(pool: &PgPool, to_secs: i64) -> Result<()> {
+async fn advance_watermark_to(pool: &PgPool, to_secs: i64) -> Result<(), DbError> {
     let mut tx = pool
         .begin()
         .await
-        .context("rollup watermark-advance begin")?;
+        .map_err(|e| DbError::during("rollup watermark-advance begin", e))?;
     set_loader_role(&mut tx).await?;
     sqlx::query(
         "UPDATE knievel.events_rollup_watermark \
@@ -133,18 +143,25 @@ async fn advance_watermark_to(pool: &PgPool, to_secs: i64) -> Result<()> {
     .bind(to_secs)
     .execute(&mut *tx)
     .await
-    .context("advance watermark")?;
+    .map_err(|e| DbError::during("advance watermark", e))?;
     tx.commit()
         .await
-        .context("rollup watermark-advance commit")?;
+        .map_err(|e| DbError::during("rollup watermark-advance commit", e))?;
     Ok(())
 }
 
 /// Aggregate one hour and bump the watermark to `hour_end`, both in
 /// a single loader-role transaction so the watermark only advances
 /// when the hour's rollup actually committed.
-async fn aggregate_and_advance(pool: &PgPool, hour_start: i64, hour_end: i64) -> Result<u64> {
-    let mut tx = pool.begin().await.context("rollup hour begin")?;
+async fn aggregate_and_advance(
+    pool: &PgPool,
+    hour_start: i64,
+    hour_end: i64,
+) -> Result<u64, DbError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| DbError::during("rollup hour begin", e))?;
     set_loader_role(&mut tx).await?;
     let aggregated = aggregate_hour(&mut tx, hour_start, hour_end).await?;
     sqlx::query(
@@ -154,18 +171,20 @@ async fn aggregate_and_advance(pool: &PgPool, hour_start: i64, hour_end: i64) ->
     .bind(hour_end)
     .execute(&mut *tx)
     .await
-    .context("update watermark")?;
-    tx.commit().await.context("rollup hour commit")?;
+    .map_err(|e| DbError::during("update watermark", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| DbError::during("rollup hour commit", e))?;
     Ok(aggregated)
 }
 
 /// `SET LOCAL ROLE knievel_loader` — transaction-scoped; see
 /// `run_once`'s doc comment for why the rollup needs BYPASSRLS.
-async fn set_loader_role(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+async fn set_loader_role(tx: &mut Transaction<'_, Postgres>) -> Result<(), DbError> {
     sqlx::query("SET LOCAL ROLE knievel_loader")
         .execute(&mut **tx)
         .await
-        .context("rollup set loader role")?;
+        .map_err(|e| DbError::during("rollup set loader role", e))?;
     Ok(())
 }
 
@@ -173,7 +192,7 @@ async fn aggregate_hour(
     tx: &mut Transaction<'_, Postgres>,
     hour_start: i64,
     hour_end: i64,
-) -> Result<u64> {
+) -> Result<u64, DbError> {
     // The aggregate query inserts canonical (non-duplicate)
     // counts. ON CONFLICT recomputes the count for the row,
     // making the rollup pass idempotent — re-running the same
@@ -218,32 +237,30 @@ async fn aggregate_hour(
     .bind(hour_end)
     .execute(&mut **tx)
     .await
-    .context("rollup aggregate insert")?;
+    .map_err(|e| DbError::during("rollup aggregate insert", e))?;
     Ok(r.rows_affected())
 }
 
 /// Hourly loop. Mirrors the partition manager's shape: gated on
 /// the leader handle, records ticks for the watchdog.
-pub fn spawn(pool: PgPool, leader: LeaderHandle) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(TICK_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            if !leader.is_leader() {
-                continue;
+pub async fn run(pool: PgPool, leader: LeaderHandle) {
+    let mut tick = tokio::time::interval(TICK_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if !leader.is_leader() {
+            continue;
+        }
+        match run_once(&pool).await {
+            Ok(wm) => {
+                tracing::info!(watermark_secs = wm, "rollup tick complete");
+                leader.record_tick();
             }
-            match run_once(&pool).await {
-                Ok(wm) => {
-                    tracing::info!(watermark_secs = wm, "rollup tick complete");
-                    leader.record_tick().await;
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "rollup tick failed");
-                }
+            Err(e) => {
+                tracing::error!(error = %e, "rollup tick failed");
             }
         }
-    })
+    }
 }
 
 #[cfg(test)]

@@ -9,11 +9,11 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
+use crate::error::XtaskError;
 
 const SPEC_PATH: &str = "openapi.yaml";
 
-pub fn run(check: bool) -> Result<()> {
+pub fn run(check: bool) -> Result<(), XtaskError> {
     let spec = knievel::openapi_spec_yaml();
     let path = Path::new(SPEC_PATH);
 
@@ -21,11 +21,13 @@ pub fn run(check: bool) -> Result<()> {
         let on_disk = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(anyhow!(
+                return Err(XtaskError::Check(format!(
                     "{SPEC_PATH} does not exist; regenerate via `cargo xtask openapi`"
-                ));
+                )));
             }
-            Err(e) => return Err(e).with_context(|| format!("reading {SPEC_PATH}")),
+            Err(e) => {
+                return Err(e).map_err(|e| XtaskError::step(format!("reading {SPEC_PATH}"), e))
+            }
         };
         if on_disk == spec {
             println!(
@@ -36,10 +38,10 @@ pub fn run(check: bool) -> Result<()> {
             Ok(())
         } else {
             eprintln!("{SPEC_PATH} drift detected. Regenerate with: cargo xtask openapi");
-            Err(anyhow!("{SPEC_PATH} is out of date"))
+            Err(XtaskError::Check(format!("{SPEC_PATH} is out of date")))
         }
     } else {
-        fs::write(path, &spec).with_context(|| format!("writing {SPEC_PATH}"))?;
+        fs::write(path, &spec).map_err(|e| XtaskError::step(format!("writing {SPEC_PATH}"), e))?;
         println!("xtask openapi: wrote {} ({} bytes)", SPEC_PATH, spec.len());
         Ok(())
     }

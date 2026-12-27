@@ -11,7 +11,6 @@
 //!   - `REQUIREMENTS.md` § 7.1, § 7.1.1
 //!   - `AUTH.md` "Authorization"
 
-use anyhow::Result;
 use sqlx::{PgPool, Postgres, Transaction};
 
 /// Begin a transaction with `knievel.org_id` (and optionally
@@ -27,7 +26,7 @@ pub async fn begin_bound<'p>(
     pool: &'p PgPool,
     org_id: &str,
     project_id: Option<&str>,
-) -> Result<Transaction<'p, Postgres>> {
+) -> Result<Transaction<'p, Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT set_config('knievel.org_id', $1, true)")
         .bind(org_id)

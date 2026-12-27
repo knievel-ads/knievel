@@ -23,7 +23,7 @@ use crate::api_tags::ApiTags;
 use crate::auth::security::BearerAuth;
 use crate::auth::Role;
 use crate::db;
-use crate::idempotency::{self, CheckResult};
+use crate::idempotency::{self, CheckResult, RequestKey};
 use crate::state::AppState;
 use crate::taxonomy;
 
@@ -298,8 +298,15 @@ impl OrgApi {
                 )));
             }
         };
+        let request_key = |key| RequestKey {
+            org_id: &path_org_id,
+            project_id: None,
+            key,
+            route: ROUTE,
+            body_hash: &body_hash,
+        };
         if let Some(key) = idempotency_key.0.as_deref() {
-            match idempotency::check(&mut tx, &path_org_id, None, key, ROUTE, &body_hash).await {
+            match idempotency::check(&mut tx, &request_key(key)).await {
                 Ok(CheckResult::Replay { status, body }) => {
                     let parsed: Result<ProjectResponse, _> = serde_json::from_slice(&body);
                     match parsed {
@@ -329,16 +336,7 @@ impl OrgApi {
             }
         }
 
-        let new_id = match random_pj_id() {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::error!(error = %e, "id generation failed");
-                return CreateProjectResponse::Internal(Json(ErrorEnvelope::of(
-                    "id_generation_failed",
-                    "could not generate a project id",
-                )));
-            }
-        };
+        let new_id = random_pj_id();
 
         // `to_char` formats timestamps as RFC 3339 in SQL so the
         // wire shape doesn't depend on a sqlx time-crate feature.
@@ -411,17 +409,7 @@ impl OrgApi {
                     )));
                 }
             };
-            if let Err(e) = idempotency::store(
-                &mut tx,
-                &path_org_id,
-                None,
-                key,
-                ROUTE,
-                &body_hash,
-                201,
-                &stored_body,
-            )
-            .await
+            if let Err(e) = idempotency::store(&mut tx, &request_key(key), 201, &stored_body).await
             {
                 tracing::error!(error = %e, "idempotency store failed");
                 return CreateProjectResponse::Internal(Json(ErrorEnvelope::of(
@@ -690,11 +678,11 @@ impl OrgApi {
 /// Generate a `pj_<12 hex chars>` id. Uses `OsRng` (already pulled
 /// in via argon2's `password_hash::rand_core`) so we don't need a
 /// direct `rand` dep.
-fn random_pj_id() -> anyhow::Result<String> {
+fn random_pj_id() -> String {
     use argon2::password_hash::rand_core::{OsRng, RngCore};
     let mut bytes = [0u8; 6];
     let mut rng = OsRng;
     rng.fill_bytes(&mut bytes);
     let s: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("pj_{s}"))
+    format!("pj_{s}")
 }

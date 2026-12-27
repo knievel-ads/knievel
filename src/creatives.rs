@@ -10,7 +10,7 @@
 //! Image upload (`POST .../{id}/image`) is wired in 3.32 against
 //! `image_upload::ImageStore`.
 
-#![allow(clippy::large_enum_variant)]
+use std::sync::Arc;
 
 use poem::web::Data;
 use poem_openapi::{
@@ -100,6 +100,10 @@ const COLS: &str = r#"
 "#;
 
 #[derive(ApiResponse)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one response is built per request, and a box would hide its typed body"
+)]
 pub enum CreateResp {
     #[oai(status = 201)]
     Created(Json<Creative>),
@@ -126,6 +130,10 @@ pub enum ListResp {
     Internal(Json<ErrorEnvelope>),
 }
 #[derive(ApiResponse)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one response is built per request, and a box would hide its typed body"
+)]
 pub enum GetResp {
     #[oai(status = 200)]
     Ok(Json<Creative>),
@@ -143,6 +151,10 @@ pub struct UploadImageRequest {
 }
 
 #[derive(ApiResponse)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one response is built per request, and a box would hide its typed body"
+)]
 pub enum UploadImageResp {
     /// Returns the updated creative with `imageUrl` pointing at
     /// the freshly stored object.
@@ -237,15 +249,17 @@ impl CreativesApi {
         // at validation-only templates (template = NULL), but
         // `templated` must have a Liquid source to render at
         // decision time.
-        if req.kind == "templated" {
-            let template_id = req.template_id.expect("checked above");
+        if let ("templated", Some(template_id)) = (req.kind.as_str(), req.template_id) {
             let has_source: Option<bool> = sqlx::query_scalar(
                 "SELECT (template IS NOT NULL) FROM knievel.creative_templates WHERE id = $1",
             )
             .bind(template_id)
             .fetch_optional(&mut *tx)
             .await
-            .unwrap_or(None);
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "creative template lookup failed");
+                None
+            });
             match has_source {
                 Some(true) => {}
                 Some(false) => {
@@ -401,7 +415,7 @@ impl CreativesApi {
             None => return UploadImageResp::Internal(Json(err("no_db", "no database configured"))),
         };
         let store = match state.0.image_store.as_ref() {
-            Some(s) => s.clone(),
+            Some(s) => Arc::clone(s),
             None => {
                 return UploadImageResp::Internal(Json(err(
                     "no_image_store",
@@ -470,16 +484,7 @@ impl CreativesApi {
 
         let uuid = random_object_uuid();
         let key = image_upload::storage_key(&pj, id, &uuid, mime);
-        let url = match store.put(&key, mime, &bytes).await {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::error!(error = %e, "image_store put failed");
-                return UploadImageResp::Internal(Json(err(
-                    "image_store_error",
-                    "could not write image to storage",
-                )));
-            }
-        };
+        let url = store.put(&key, mime, &bytes);
 
         let updated: Result<Creative, _> = sqlx::query_as(&format!(
             "UPDATE knievel.creatives SET image_url = $1 WHERE id = $2 RETURNING {COLS}"

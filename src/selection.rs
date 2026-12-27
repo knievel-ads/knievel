@@ -19,8 +19,6 @@
 //! concern (audit, role gate). Step 7 (HMAC) lives in `hmac.rs`
 //! (Phase 3.16).
 
-#![allow(dead_code)]
-
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 

@@ -68,7 +68,10 @@ async fn verify_bearer(req: &Request, bearer: Bearer) -> Option<Principal> {
     let parsed = opaque::parse(&bearer.token).ok()?;
     let db_id = parsed.db_id();
 
-    let mut tx = db::begin_auth_lookup(pool, &db_id).await.ok()?;
+    let mut tx = db::begin_auth_lookup(pool, &db_id)
+        .await
+        .map_err(log_lookup_failure)
+        .ok()?;
 
     // Liveness filtered at the DB layer so the time crate doesn't
     // need to be a sqlx feature.
@@ -82,6 +85,7 @@ async fn verify_bearer(req: &Request, bearer: Bearer) -> Option<Principal> {
     .bind(&db_id)
     .fetch_optional(&mut *tx)
     .await
+    .map_err(log_lookup_failure)
     .ok()?;
     let (org_id, project_id, scope, role, secret_hash) = row?;
 
@@ -120,4 +124,8 @@ fn looks_like_jwt(token: &str) -> bool {
         return false;
     };
     header.get("alg").and_then(|v| v.as_str()).is_some()
+}
+
+fn log_lookup_failure(error: sqlx::Error) {
+    tracing::error!(error = %error, "token lookup failed; refusing the bearer");
 }

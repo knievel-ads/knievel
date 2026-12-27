@@ -10,9 +10,9 @@
 //! Skipped when `DATABASE_URL` is not set; runs against the CI
 //! Postgres service container.
 
-use anyhow::Result;
 use poem::test::TestClient;
 use poem::EndpointExt;
+use testlib::Result;
 
 /// A fully-bootstrapped fixture: ephemeral DB with two orgs, each
 /// with one minted token whose plaintext is returned alongside the

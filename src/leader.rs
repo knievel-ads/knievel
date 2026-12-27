@@ -19,16 +19,20 @@
 //!
 //! Spec: `REQUIREMENTS.md` § 7.5.
 
-#![allow(dead_code)]
-
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use sqlx::{PgConnection, PgPool, Row};
-use tokio::sync::Mutex;
 use tokio::time::sleep;
+
+#[derive(Debug, thiserror::Error)]
+enum LeaderError {
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+    #[error("watchdog deadline exceeded")]
+    WatchdogExpired,
+}
 
 /// Advisory-lock id. Same constant across every knievel
 /// instance so they all race for the same lock. Pulled out as
@@ -58,15 +62,24 @@ impl LeaderHandle {
     }
     /// Periodic-jobs scheduler calls this on every successful
     /// tick. The watchdog reads it to enforce the deadline.
-    pub async fn record_tick(&self) {
-        let mut g = self.last_tick.lock().await;
+    pub fn record_tick(&self) {
+        let mut g = self
+            .last_tick
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         *g = Some(Instant::now());
+    }
+    fn idle_for(&self) -> Duration {
+        self.last_tick
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or(Duration::ZERO, |last| last.elapsed())
     }
 }
 
 /// Acquire the advisory lock against `conn`. Returns true if
 /// we got it; false if another instance already holds it.
-pub async fn try_acquire(conn: &mut PgConnection) -> Result<bool> {
+pub async fn try_acquire(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     let row = sqlx::query("SELECT pg_try_advisory_lock($1) AS got")
         .bind(LEADER_LOCK_ID)
         .fetch_one(conn)
@@ -77,7 +90,7 @@ pub async fn try_acquire(conn: &mut PgConnection) -> Result<bool> {
 
 /// Release the advisory lock. Idempotent — releases nothing if
 /// we never held it.
-pub async fn release(conn: &mut PgConnection) -> Result<()> {
+pub async fn release(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(LEADER_LOCK_ID)
         .execute(conn)
@@ -91,19 +104,17 @@ pub async fn release(conn: &mut PgConnection) -> Result<()> {
 /// scheduler hasn't ticked within `WATCHDOG_BUDGET`, this task
 /// drops the lock and the process exits so another instance
 /// can take over.
-pub fn spawn(pool: PgPool, handle: LeaderHandle) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            if let Err(e) = run_one_session(&pool, &handle).await {
-                tracing::warn!(error = %e, "leader session ended; reconnect in 5 s");
-            }
-            handle.is_leader.store(false, Ordering::Release);
-            sleep(Duration::from_secs(5)).await;
+pub async fn run(pool: PgPool, handle: LeaderHandle) {
+    loop {
+        if let Err(e) = run_one_session(&pool, &handle).await {
+            tracing::warn!(error = %e, "leader session ended; reconnect in 5 s");
         }
-    })
+        handle.is_leader.store(false, Ordering::Release);
+        sleep(Duration::from_secs(5)).await;
+    }
 }
 
-async fn run_one_session(pool: &PgPool, handle: &LeaderHandle) -> Result<()> {
+async fn run_one_session(pool: &PgPool, handle: &LeaderHandle) -> Result<(), LeaderError> {
     let mut conn = pool.acquire().await?;
     loop {
         if try_acquire(&mut conn).await? {
@@ -112,24 +123,25 @@ async fn run_one_session(pool: &PgPool, handle: &LeaderHandle) -> Result<()> {
             // Record a synthetic tick at lock acquisition so the
             // watchdog has a starting deadline before any
             // scheduler tick lands.
-            handle.record_tick().await;
+            handle.record_tick();
             // Hold the lock as long as the connection stays
             // alive AND the watchdog is satisfied.
             loop {
                 sleep(Duration::from_secs(30)).await;
-                let last = handle.last_tick.lock().await.unwrap_or_else(Instant::now);
-                if last.elapsed() > WATCHDOG_BUDGET {
+                if handle.idle_for() > WATCHDOG_BUDGET {
                     tracing::error!(
                         budget_secs = WATCHDOG_BUDGET.as_secs(),
                         "watchdog deadline exceeded; releasing lock"
                     );
-                    let _ = release(&mut conn).await;
+                    if let Err(error) = release(&mut conn).await {
+                        tracing::warn!(error = %error, "leader lock release failed");
+                    }
                     handle.is_leader.store(false, Ordering::Release);
-                    return Err(anyhow::anyhow!("watchdog deadline exceeded"));
+                    return Err(LeaderError::WatchdogExpired);
                 }
                 // Cheap liveness check — if the connection died
                 // the SELECT errors and we drop out to retry.
-                let _ = sqlx::query("SELECT 1").fetch_one(&mut *conn).await?;
+                sqlx::query("SELECT 1").fetch_one(&mut *conn).await?;
             }
         } else {
             // Another instance holds the lock. Sleep and retry.
@@ -151,9 +163,9 @@ mod tests {
     #[tokio::test]
     async fn handle_record_tick_updates_state() {
         let h = LeaderHandle::new();
-        assert!(h.last_tick.lock().await.is_none());
-        h.record_tick().await;
-        assert!(h.last_tick.lock().await.is_some());
+        assert!(h.last_tick.lock().unwrap().is_none());
+        h.record_tick();
+        assert!(h.last_tick.lock().unwrap().is_some());
     }
 
     #[test]

@@ -29,9 +29,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::Result;
-
-use crate::cli::seed_demo;
+use crate::cli::seed_demo::{self, SeedError};
 
 pub struct CreateOrgArgs {
     pub database_url: String,
@@ -63,7 +61,7 @@ pub struct CreateOrgOutput {
     pub org_was_new: bool,
 }
 
-pub async fn create_org(args: CreateOrgArgs) -> Result<CreateOrgOutput> {
+pub async fn create_org(args: CreateOrgArgs) -> Result<CreateOrgOutput, SeedError> {
     let pool = seed_demo::connect(&args.database_url).await?;
 
     let (org_id, org_was_new) = seed_demo::upsert_org(&pool, &args.external_id, &args.name).await?;

@@ -6,8 +6,6 @@
 //! (partition manager, rollup compute) hang off the leader
 //! handle and don't need their own slot.
 
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use sqlx::PgPool;
@@ -15,7 +13,7 @@ use sqlx::PgPool;
 use crate::auth::jwt::JwtVerifier;
 use crate::config::AdminUiConfig;
 use crate::events::EventSender;
-use crate::image_upload::ImageStore;
+use crate::image_upload::InMemoryStore;
 use crate::leader::LeaderHandle;
 use crate::snapshot::SnapshotStore;
 
@@ -42,7 +40,7 @@ pub struct AppState {
     /// Object storage for creative images (Phase 3.29). `None`
     /// in tests that don't exercise upload; production injects
     /// the configured backend (S3/MinIO/in-memory).
-    pub image_store: Option<Arc<dyn ImageStore>>,
+    pub image_store: Option<Arc<InMemoryStore>>,
     /// Decision-time flags. Today: the global force-override
     /// kill switch (`API.md` § 1: "decisions.force_overrides_enabled
     /// = false disables the path entirely"). Defaults to true so
@@ -100,7 +98,7 @@ impl AppState {
         self
     }
 
-    pub fn with_image_store(mut self, image_store: Arc<dyn ImageStore>) -> Self {
+    pub fn with_image_store(mut self, image_store: Arc<InMemoryStore>) -> Self {
         self.image_store = Some(image_store);
         self
     }

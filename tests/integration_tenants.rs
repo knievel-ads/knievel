@@ -9,8 +9,8 @@
 //! Skipped (with a warning) when `DATABASE_URL` is not set; runs
 //! against the CI Postgres service container otherwise.
 
-use anyhow::Result;
 use testlib::tenant::begin_bound;
+use testlib::Result;
 
 #[tokio::test]
 async fn rls_isolates_projects_across_orgs() -> Result<()> {

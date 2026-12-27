@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{bail, Context, Result};
+use crate::error::XtaskError;
 use regex::Regex;
 
 #[derive(Debug)]
@@ -34,17 +34,20 @@ impl fmt::Display for ReleaseVersion {
 }
 
 impl ReleaseVersion {
-    fn parse_tag(tag: &str) -> Result<Self> {
-        let version = tag
-            .strip_prefix('v')
-            .with_context(|| format!("release tag must start with `v` (got `{tag}`)"))?;
-        Self::parse(version).with_context(|| format!("invalid release tag `{tag}`"))
+    fn parse_tag(tag: &str) -> Result<Self, XtaskError> {
+        let version = tag.strip_prefix('v').ok_or_else(|| {
+            XtaskError::Check(format!("release tag must start with `v` (got `{tag}`)"))
+        })?;
+        Self::parse(version)
+            .map_err(|e| XtaskError::step(format!("invalid release tag `{tag}`"), e))
     }
 
-    fn parse(version: &str) -> Result<Self> {
+    fn parse(version: &str) -> Result<Self, XtaskError> {
         let parts: Vec<_> = version.split('.').collect();
         if parts.len() != 3 {
-            bail!("version must be exactly `MAJOR.MINOR.PATCH`");
+            return Err(XtaskError::Check(
+                "version must be exactly `MAJOR.MINOR.PATCH`".to_string(),
+            ));
         }
         let mut values = [0_u64; 3];
         for (index, part) in parts.iter().enumerate() {
@@ -52,11 +55,13 @@ impl ReleaseVersion {
                 || !part.bytes().all(|byte| byte.is_ascii_digit())
                 || (part.len() > 1 && part.starts_with('0'))
             {
-                bail!("version components must be decimal integers without leading zeros");
+                return Err(XtaskError::Check(
+                    "version components must be decimal integers without leading zeros".to_string(),
+                ));
             }
-            values[index] = part
-                .parse::<u64>()
-                .with_context(|| format!("version component `{part}` is out of range"))?;
+            values[index] = part.parse::<u64>().map_err(|e| {
+                XtaskError::step(format!("version component `{part}` is out of range"), e)
+            })?;
         }
         Ok(Self {
             major: values[0],
@@ -66,28 +71,31 @@ impl ReleaseVersion {
     }
 }
 
-pub fn run(args: Args) -> Result<()> {
+pub fn run(args: Args) -> Result<(), XtaskError> {
     let version = ReleaseVersion::parse_tag(&args.tag)?;
     let head = git_output(&["rev-parse", "HEAD"])?;
     let tagged = git_output(&["rev-parse", &format!("{}^{{commit}}", args.tag)])?;
     if head != tagged {
-        bail!(
+        return Err(XtaskError::Check(format!(
             "tag {} resolves to {}, but the checked-out commit is {}",
-            args.tag,
-            tagged,
-            head
-        );
+            args.tag, tagged, head
+        )));
     }
 
     let ancestry = Command::new("git")
         .args(["merge-base", "--is-ancestor", &head, &args.main_ref])
         .status()
-        .with_context(|| format!("checking whether {head} is on {}", args.main_ref))?;
+        .map_err(|e| {
+            XtaskError::step(
+                format!("checking whether {head} is on {}", args.main_ref),
+                e,
+            )
+        })?;
     if !ancestry.success() {
-        bail!(
+        return Err(XtaskError::Check(format!(
             "tagged commit {head} is not reachable from {}; refusing release",
             args.main_ref
-        );
+        )));
     }
 
     let tags = git_output(&["tag", "--list", "v*"])?;
@@ -101,11 +109,13 @@ pub fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_proposed_tag(tag: &str) -> Result<()> {
+pub(crate) fn validate_proposed_tag(tag: &str) -> Result<(), XtaskError> {
     let target = ReleaseVersion::parse_tag(tag)?;
     let tags = git_output(&["tag", "--list", "v*"])?;
     if tags.lines().any(|existing| existing == tag) {
-        bail!("release tag {tag} already exists");
+        return Err(XtaskError::Check(format!(
+            "release tag {tag} already exists"
+        )));
     }
     ensure_newer_than_existing(target, "", tags.lines())
 }
@@ -114,14 +124,16 @@ fn ensure_newer_than_existing<'a>(
     target: ReleaseVersion,
     current_tag: &str,
     tags: impl Iterator<Item = &'a str>,
-) -> Result<()> {
+) -> Result<(), XtaskError> {
     let highest_prior = tags
         .filter(|tag| *tag != current_tag)
         .filter_map(|tag| ReleaseVersion::parse_tag(tag).ok())
         .max();
     if let Some(highest) = highest_prior {
         if target <= highest {
-            bail!("release {target} is not newer than highest existing release {highest}");
+            return Err(XtaskError::Check(format!(
+                "release {target} is not newer than highest existing release {highest}"
+            )));
         }
     }
     Ok(())
@@ -131,7 +143,7 @@ fn ensure_newer_than_existing<'a>(
 ///
 /// Kept separate from the git checks so release preparation can verify its
 /// generated files before a tag exists and fixture tests can exercise failures.
-pub(crate) fn validate_release_files(root: &Path, tag: &str) -> Result<()> {
+pub(crate) fn validate_release_files(root: &Path, tag: &str) -> Result<(), XtaskError> {
     let version = ReleaseVersion::parse_tag(tag)?;
     let version_text = version.to_string();
 
@@ -155,13 +167,15 @@ pub(crate) fn validate_release_files(root: &Path, tag: &str) -> Result<()> {
     let members = table_at(&root_manifest, &["workspace"])?
         .get("members")
         .and_then(toml::Value::as_array)
-        .context("Cargo.toml workspace.members must be an array")?;
+        .ok_or_else(|| XtaskError::Check("Cargo.toml workspace.members must be an array".into()))?;
     for member in members {
-        let member = member
-            .as_str()
-            .context("Cargo.toml workspace member must be a string")?;
+        let member = member.as_str().ok_or_else(|| {
+            XtaskError::Check("Cargo.toml workspace member must be a string".into())
+        })?;
         if member.contains(['*', '?', '[']) {
-            bail!("release preflight does not accept globbed workspace member `{member}`");
+            return Err(XtaskError::Check(format!(
+                "release preflight does not accept globbed workspace member `{member}`"
+            )));
         }
         manifests.push(root.join(member).join("Cargo.toml"));
     }
@@ -169,14 +183,25 @@ pub(crate) fn validate_release_files(root: &Path, tag: &str) -> Result<()> {
     let mut local_packages = BTreeSet::new();
     for manifest_path in manifests {
         let manifest = read_toml(&manifest_path)?;
-        let package = table_at(&manifest, &["package"])
-            .with_context(|| format!("{} has no [package] table", manifest_path.display()))?;
+        let package = table_at(&manifest, &["package"]).map_err(|e| {
+            XtaskError::step(
+                format!("{} has no [package] table", manifest_path.display()),
+                e,
+            )
+        })?;
         let name = package
             .get("name")
             .and_then(toml::Value::as_str)
-            .with_context(|| format!("{} package.name is missing", manifest_path.display()))?;
+            .ok_or_else(|| {
+                XtaskError::Check(format!(
+                    "{} package.name is missing",
+                    manifest_path.display()
+                ))
+            })?;
         if !local_packages.insert(name.to_owned()) {
-            bail!("duplicate local package name `{name}`");
+            return Err(XtaskError::Check(format!(
+                "duplicate local package name `{name}`"
+            )));
         }
         require_workspace_or_value(
             package,
@@ -197,7 +222,7 @@ pub(crate) fn validate_release_files(root: &Path, tag: &str) -> Result<()> {
     let lock_packages = lock
         .get("package")
         .and_then(toml::Value::as_array)
-        .context("Cargo.lock has no package array")?;
+        .ok_or_else(|| XtaskError::Check("Cargo.lock has no package array".into()))?;
     for name in &local_packages {
         let matches: Vec<_> = lock_packages
             .iter()
@@ -208,10 +233,10 @@ pub(crate) fn validate_release_files(root: &Path, tag: &str) -> Result<()> {
             })
             .collect();
         if matches.len() != 1 {
-            bail!(
+            return Err(XtaskError::Check(format!(
                 "Cargo.lock must contain exactly one source-free local package `{name}`; found {}",
                 matches.len()
-            );
+            )));
         }
         require_string(
             matches[0],
@@ -224,16 +249,18 @@ pub(crate) fn validate_release_files(root: &Path, tag: &str) -> Result<()> {
     let openapi_path = root.join("openapi.yaml");
     let openapi: serde_yaml::Value = serde_yaml::from_str(
         &fs::read_to_string(&openapi_path)
-            .with_context(|| format!("reading {}", openapi_path.display()))?,
+            .map_err(|e| XtaskError::step(format!("reading {}", openapi_path.display()), e))?,
     )
-    .with_context(|| format!("parsing {}", openapi_path.display()))?;
+    .map_err(|e| XtaskError::step(format!("parsing {}", openapi_path.display()), e))?;
     let openapi_version = openapi
         .get("info")
         .and_then(|value| value.get("version"))
         .and_then(serde_yaml::Value::as_str)
-        .context("openapi.yaml info.version must be a string")?;
+        .ok_or_else(|| XtaskError::Check("openapi.yaml info.version must be a string".into()))?;
     if openapi_version != version_text {
-        bail!("openapi.yaml info.version is `{openapi_version}`, expected `{version_text}`");
+        return Err(XtaskError::Check(format!(
+            "openapi.yaml info.version is `{openapi_version}`, expected `{version_text}`"
+        )));
     }
 
     validate_changelog(root, &version_text)?;
@@ -241,73 +268,90 @@ pub(crate) fn validate_release_files(root: &Path, tag: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_changelog(root: &Path, version: &str) -> Result<()> {
+fn validate_changelog(root: &Path, version: &str) -> Result<(), XtaskError> {
     let path = root.join("CHANGELOG.md");
-    let changelog =
-        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let changelog = fs::read_to_string(&path)
+        .map_err(|e| XtaskError::step(format!("reading {}", path.display()), e))?;
     let escaped = regex::escape(version);
     let heading = Regex::new(&format!(
         r"(?m)^## \[{escaped}\] — [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$"
     ))?;
     if !heading.is_match(&changelog) {
-        bail!("CHANGELOG.md is missing the dated `## [{version}]` release heading");
+        return Err(XtaskError::Check(format!(
+            "CHANGELOG.md is missing the dated `## [{version}]` release heading"
+        )));
     }
 
     let version_link = Regex::new(&format!(
         r"(?m)^\[{escaped}\]: https://github\.com/knievel-ads/knievel/(?:compare/[^[:space:]]+\.\.\.v{escaped}|releases/tag/v{escaped})$"
     ))?;
     if !version_link.is_match(&changelog) {
-        bail!("CHANGELOG.md is missing a canonical [{version}] release link");
+        return Err(XtaskError::Check(format!(
+            "CHANGELOG.md is missing a canonical [{version}] release link"
+        )));
     }
 
     let expected_unreleased =
         format!("[Unreleased]: https://github.com/knievel-ads/knievel/compare/v{version}...HEAD");
     if !changelog.lines().any(|line| line == expected_unreleased) {
-        bail!("CHANGELOG.md [Unreleased] link must start at v{version}");
+        return Err(XtaskError::Check(format!(
+            "CHANGELOG.md [Unreleased] link must start at v{version}"
+        )));
     }
     Ok(())
 }
 
-fn validate_license(root: &Path) -> Result<()> {
+fn validate_license(root: &Path) -> Result<(), XtaskError> {
     let path = root.join("LICENSE");
-    let license = fs::read_to_string(&path)
-        .with_context(|| format!("MIT LICENSE is required at {}", path.display()))?;
+    let license = fs::read_to_string(&path).map_err(|e| {
+        XtaskError::step(format!("MIT LICENSE is required at {}", path.display()), e)
+    })?;
     for marker in [
         "MIT License",
         "Permission is hereby granted, free of charge",
         "THE SOFTWARE IS PROVIDED \"AS IS\"",
     ] {
         if !license.contains(marker) {
-            bail!("LICENSE is not recognizable MIT text (missing `{marker}`)");
+            return Err(XtaskError::Check(format!(
+                "LICENSE is not recognizable MIT text (missing `{marker}`)"
+            )));
         }
     }
     Ok(())
 }
 
-fn read_toml(path: &Path) -> Result<toml::Value> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+fn read_toml(path: &Path) -> Result<toml::Value, XtaskError> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| XtaskError::step(format!("reading {}", path.display()), e))?;
+    toml::from_str(&text).map_err(|e| XtaskError::step(format!("parsing {}", path.display()), e))
 }
 
-fn table_at<'a>(value: &'a toml::Value, path: &[&str]) -> Result<&'a toml::Table> {
+fn table_at<'a>(value: &'a toml::Value, path: &[&str]) -> Result<&'a toml::Table, XtaskError> {
     let mut current = value;
     for key in path {
         current = current
             .get(*key)
-            .with_context(|| format!("missing TOML key {}", path.join(".")))?;
+            .ok_or_else(|| XtaskError::Check(format!("missing TOML key {}", path.join("."))))?;
     }
     current
         .as_table()
-        .with_context(|| format!("TOML key {} must be a table", path.join(".")))
+        .ok_or_else(|| XtaskError::Check(format!("TOML key {} must be a table", path.join("."))))
 }
 
-fn require_string(table: &toml::Table, key: &str, label: &str, expected: &str) -> Result<()> {
+fn require_string(
+    table: &toml::Table,
+    key: &str,
+    label: &str,
+    expected: &str,
+) -> Result<(), XtaskError> {
     let actual = table
         .get(key)
         .and_then(toml::Value::as_str)
-        .with_context(|| format!("{label} must be a string"))?;
+        .ok_or_else(|| XtaskError::Check(format!("{label} must be a string")))?;
     if actual != expected {
-        bail!("{label} is `{actual}`, expected `{expected}`");
+        return Err(XtaskError::Check(format!(
+            "{label} is `{actual}`, expected `{expected}`"
+        )));
     }
     Ok(())
 }
@@ -317,7 +361,7 @@ fn require_workspace_or_value(
     key: &str,
     expected: &str,
     label: &str,
-) -> Result<()> {
+) -> Result<(), XtaskError> {
     match table.get(key) {
         Some(toml::Value::String(actual)) if actual == expected => Ok(()),
         Some(toml::Value::Table(inheritance))
@@ -325,24 +369,24 @@ fn require_workspace_or_value(
         {
             Ok(())
         }
-        Some(other) => {
-            bail!("{label} must be `{expected}` or inherit workspace metadata (got {other})")
-        }
-        None => bail!("{label} is missing"),
+        Some(other) => Err(XtaskError::Check(format!(
+            "{label} must be `{expected}` or inherit workspace metadata (got {other})"
+        ))),
+        None => Err(XtaskError::Check(format!("{label} is missing"))),
     }
 }
 
-fn git_output(args: &[&str]) -> Result<String> {
+fn git_output(args: &[&str]) -> Result<String, XtaskError> {
     let output = Command::new("git")
         .args(args)
         .output()
-        .with_context(|| format!("running git {}", args.join(" ")))?;
+        .map_err(|e| XtaskError::step(format!("running git {}", args.join(" ")), e))?;
     if !output.status.success() {
-        bail!(
+        return Err(XtaskError::Check(format!(
             "git {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
-        );
+        )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
@@ -366,7 +410,9 @@ mod tests {
                 "knievel-release-preflight-{}-{id}",
                 std::process::id()
             ));
-            let _ = fs::remove_dir_all(&root);
+            if root.exists() {
+                fs::remove_dir_all(&root).unwrap();
+            }
             fs::create_dir_all(root.join("xtask")).unwrap();
             fs::create_dir_all(root.join("testlib")).unwrap();
             fs::write(
@@ -428,7 +474,9 @@ version = "1.2.3"
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
+            if let Err(error) = fs::remove_dir_all(&self.root) {
+                eprintln!("could not remove {}: {error}", self.root.display());
+            }
         }
     }
 

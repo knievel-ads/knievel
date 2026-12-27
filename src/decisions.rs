@@ -14,8 +14,6 @@
 //!
 //! Spec refs: `API.md` § 1, `REQUIREMENTS.md` § 6.1.
 
-#![allow(clippy::large_enum_variant)]
-
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -340,15 +338,17 @@ pub fn decide_pure(
                 creative,
             });
             events_to_send.push(decision_event(
-                principal,
-                project_id,
+                &EventSource {
+                    principal,
+                    project_id,
+                    snapshot_version,
+                    now_ms,
+                    context,
+                },
                 placement,
                 resolved,
                 c,
                 &nonce,
-                snapshot_version,
-                now_ms,
-                context,
             ));
         }
         decisions.insert(placement.id.clone(), placement_out);
@@ -445,24 +445,19 @@ impl DecisionsApi {
         // is `403 force_disabled` regardless of which control
         // tripped (caller debugging info would just leak the gate's
         // state).
-        let force_requested = req.placements.iter().any(|p| p.force.is_some());
-        let force_active = if force_requested {
-            match force_gate(
+        let force_active = req.placements.iter().any(|p| p.force.is_some());
+        if force_active
+            && !force_permitted(
                 &principal,
                 project,
                 state.0.decisions.force_overrides_enabled,
-            ) {
-                Ok(()) => true,
-                Err(()) => {
-                    return DecisionsResp::Forbidden(Json(err(
-                        "force_disabled",
-                        "force.* overrides not permitted for this principal/project",
-                    )))
-                }
-            }
-        } else {
-            false
-        };
+            )
+        {
+            return DecisionsResp::Forbidden(Json(err(
+                "force_disabled",
+                "force.* overrides not permitted for this principal/project",
+            )));
+        }
 
         // When force is honored, write a single `force.honored`
         // audit row covering the request before computing picks.
@@ -505,7 +500,9 @@ impl DecisionsApi {
         // fully composed. Saturation fails fast at `503` per
         // `API.md` § 4 / `REQUIREMENTS.md` § 7.6.
         if let Some(sender) = state.0.events.as_ref() {
-            if let Err(()) = drain_to_sender(sender, outcome.events) {
+            if let Err(SendError::ChannelSaturated | SendError::FlusherDown) =
+                drain_to_sender(sender, outcome.events)
+            {
                 return DecisionsResp::Unavailable(Json(err(
                     "event_channel_saturated",
                     "events flusher cannot keep up; retry with backoff",
@@ -520,22 +517,9 @@ impl DecisionsApi {
 /// Three-control + kill-switch gate from `API.md` § 1.
 /// Returns `Ok(())` only when every control passes; otherwise
 /// `Err(())` so the caller emits `403 force_disabled`.
-fn force_gate(
-    principal: &Principal,
-    project: &ProjectSnapshot,
-    global_enabled: bool,
-) -> Result<(), ()> {
-    if !global_enabled {
-        return Err(());
-    }
-    if !project.allow_force_decision {
-        return Err(());
-    }
+fn force_permitted(principal: &Principal, project: &ProjectSnapshot, global_enabled: bool) -> bool {
     // "Project Admin or higher." `Role::Admin` is the v0 mapping.
-    if !principal.has_role_at_least(Role::Admin) {
-        return Err(());
-    }
-    Ok(())
+    global_enabled && project.allow_force_decision && principal.has_role_at_least(Role::Admin)
 }
 
 /// Persist a `force.honored` audit row inside the prologue's
@@ -588,6 +572,16 @@ fn forced_candidate(project: &ProjectSnapshot, ad_id: i64) -> Option<Candidate<'
     Some(Candidate { ad, flight })
 }
 
+#[derive(Debug, thiserror::Error)]
+enum CreativeError {
+    #[error("templated creative {creative_id} has no template source")]
+    MissingSource { creative_id: i64 },
+    #[error("unknown creative kind {0:?}")]
+    UnknownKind(String),
+    #[error(transparent)]
+    Render(#[from] rendering::RenderError),
+}
+
 /// Turn a snapshot creative into the typed decision-response
 /// `creative` block. Pure for `image`/`html`/`native`; for
 /// `templated` it renders the Liquid `source` against the
@@ -600,7 +594,7 @@ fn forced_candidate(project: &ProjectSnapshot, ad_id: i64) -> Option<Candidate<'
 fn build_decision_creative(
     c: &SnapshotCreative,
     ctx: RenderCtx<'_>,
-) -> anyhow::Result<DecisionCreative> {
+) -> Result<DecisionCreative, CreativeError> {
     let dc = match c.kind.as_str() {
         "image" => DecisionCreative::Image(ImageCreative {
             image_url: c.image_url.clone(),
@@ -619,9 +613,10 @@ fn build_decision_creative(
             click_through_url: c.click_through_url.clone(),
         }),
         "templated" => {
-            let source = c.template_source.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("templated creative {} has no template source", c.id)
-            })?;
+            let source = c
+                .template_source
+                .as_deref()
+                .ok_or(CreativeError::MissingSource { creative_id: c.id })?;
             let body = rendering::render_templated(source, &c.values, ctx)?;
             DecisionCreative::Templated(TemplatedCreative {
                 template: c.template_name.clone(),
@@ -630,33 +625,37 @@ fn build_decision_creative(
                 click_through_url: c.click_through_url.clone(),
             })
         }
-        other => anyhow::bail!("unknown creative kind {other:?}"),
+        other => return Err(CreativeError::UnknownKind(other.to_string())),
     };
     Ok(dc)
 }
 
+struct EventSource<'a> {
+    principal: &'a Principal,
+    project_id: &'a str,
+    snapshot_version: i64,
+    now_ms: i64,
+    context: Option<&'a DecisionContext>,
+}
+
 /// Build a Decision event row for the COPY flusher.
-#[allow(clippy::too_many_arguments)]
 fn decision_event(
-    principal: &Principal,
-    project_id: &str,
+    source: &EventSource<'_>,
     placement: &DecisionPlacement,
     site_id: i64,
     cand: &Candidate<'_>,
     nonce: &[u8; 8],
-    snapshot_version: i64,
-    now_ms: i64,
-    context: Option<&DecisionContext>,
 ) -> events::Event {
+    let context = source.context;
     let zone_id = placement.zone_ids.as_ref().and_then(|z| z.first().copied());
     // Decision rows are not deduppable via the HMAC dedup_key
     // (Decisions aren't signed URLs); the events_raw uniqueness
     // on `(project_id, kind, dedup_key, ts)` accepts NULL for
     // dedup_key, so leaving it `None` skips dedup as intended.
     events::Event {
-        ts_ms: now_ms,
-        org_id: principal.org_id.clone(),
-        project_id: project_id.to_string(),
+        ts_ms: source.now_ms,
+        org_id: source.principal.org_id.clone(),
+        project_id: source.project_id.to_string(),
         kind: EventKind::Decision,
         placement_id: Some(placement.id.clone()),
         site_id: Some(site_id),
@@ -676,26 +675,16 @@ fn decision_event(
         user_agent_hash: context.and_then(|c| c.user_agent.as_deref()).map(ua_hash),
         signature_nonce: Some(nonce.to_vec()),
         dedup_key: None,
-        snapshot_version: Some(snapshot_version),
+        snapshot_version: Some(source.snapshot_version),
     }
 }
 
 /// Send each event into the bounded channel; bubble up the
 /// first saturation as `Err(())`.
-fn drain_to_sender(sender: &EventSender, batch: Vec<events::Event>) -> Result<(), ()> {
-    for ev in batch {
-        match sender.try_send(ev) {
-            Ok(()) => {}
-            Err(SendError::ChannelSaturated) => return Err(()),
-            Err(SendError::FlusherDown) => {
-                // Flusher's gone; treat as saturation for the
-                // caller — the cluster is in degraded mode and
-                // backoff is the right behavior.
-                return Err(());
-            }
-        }
-    }
-    Ok(())
+fn drain_to_sender(sender: &EventSender, batch: Vec<events::Event>) -> Result<(), SendError> {
+    batch
+        .into_iter()
+        .try_for_each(|event| sender.try_send(event))
 }
 
 fn referrer_host(referrer: &str) -> Option<String> {
@@ -888,24 +877,19 @@ impl ExplainApi {
         // the gate is a safety property — silently letting the
         // explainer reveal "what would force.* return?" without
         // the controls would defeat the role check.
-        let force_requested = req.placements.iter().any(|p| p.force.is_some());
-        let force_active = if force_requested {
-            match force_gate(
+        let force_active = req.placements.iter().any(|p| p.force.is_some());
+        if force_active
+            && !force_permitted(
                 &principal,
                 project,
                 state.0.decisions.force_overrides_enabled,
-            ) {
-                Ok(()) => true,
-                Err(()) => {
-                    return ExplainResp::Forbidden(Json(err(
-                        "force_disabled",
-                        "force.* overrides not permitted for this principal/project",
-                    )))
-                }
-            }
-        } else {
-            false
-        };
+            )
+        {
+            return ExplainResp::Forbidden(Json(err(
+                "force_disabled",
+                "force.* overrides not permitted for this principal/project",
+            )));
+        }
 
         let block = build_block(&req.block);
         let now_ms = epoch_ms();
@@ -1153,13 +1137,13 @@ mod tests {
         let p_open = project_with(true);
         let p_closed = project_with(false);
 
-        assert!(force_gate(&admin, &p_open, true).is_ok());
+        assert!(force_permitted(&admin, &p_open, true));
         // Global kill switch off → reject.
-        assert!(force_gate(&admin, &p_open, false).is_err());
+        assert!(!force_permitted(&admin, &p_open, false));
         // Per-project flag off → reject.
-        assert!(force_gate(&admin, &p_closed, true).is_err());
+        assert!(!force_permitted(&admin, &p_closed, true));
         // Role too low → reject.
-        assert!(force_gate(&editor, &p_open, true).is_err());
+        assert!(!force_permitted(&editor, &p_open, true));
     }
 
     #[test]

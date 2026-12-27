@@ -139,10 +139,17 @@ Verify before assuming:
 - **Workspace deps via `[workspace.dependencies]`** with members
   opting in via `dep = { workspace = true }`. Don't pin per-crate
   unless intentional.
-- **Module-level `#![allow(dead_code)]`** is the agreed-upon way
-  to keep `clippy -D warnings` happy when a config struct is
-  parsed today but read in a later phase. Remove the allow
-  attribute when consumers land.
+- **Rust follows
+  [xrl/agents RUST_STYLE.md](https://github.com/xrl/agents/blob/main/RUST_STYLE.md)**,
+  and `[workspace.lints]` plus `clippy.toml` enforce what a compiler
+  can. An exception is `#[expect(…, reason = "…")]` at the site, never
+  `#[allow]` and never for a module.
+- **Errors are `thiserror` enums, with no `anyhow`.** Wrap a query with
+  `DbError::during("what it was doing", e)`, and print or log a whole
+  chain with `error::error_chain`. Tests return `testlib::Result`.
+- **Background loops belong to `server::Background`,** which stops them
+  and flushes queued events at shutdown. Don't `tokio::spawn` and drop
+  the handle.
 - **Spec follow-ups stay in `PHASES.md` Notes**, not as code
   comments. Prevents rot when the spec is updated.
 - **`xtask` subcommand pattern**: stub the file in the phase
@@ -250,9 +257,8 @@ Future sessions: don't relearn these.
 10. **`clippy::large_enum_variant` trips on `ApiResponse` enums
     where the typed Json variant is a wide struct** (10+ fields).
     Boxing for one alloc per response isn't worth obscuring the
-    typed return — add `#![allow(clippy::large_enum_variant)]`
-    at module level. Convention used in
-    `flights.rs`/`creatives.rs`/`sites.rs`/etc.
+    typed return — add `#[expect(clippy::large_enum_variant, reason = "…")]`
+    to that enum, as `flights.rs` and `creatives.rs` do.
 
 11. **`serde_json::Value` works as a `poem-openapi` Object field,**
     surfacing as a free-form JSON `Any` schema in the spec.

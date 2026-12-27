@@ -48,7 +48,11 @@ impl PgErrorKind {
             PgErrorKind::UniqueViolation {
                 constraint: Some(c),
             } => c.contains("external_id"),
-            _ => false,
+            PgErrorKind::UniqueViolation { constraint: None }
+            | PgErrorKind::ForeignKeyViolation { .. }
+            | PgErrorKind::CheckViolation { .. }
+            | PgErrorKind::NotNullViolation
+            | PgErrorKind::Other => false,
         }
     }
 
@@ -71,16 +75,10 @@ impl PgErrorKind {
     /// from PK collisions.
     pub fn constraint(&self) -> Option<&str> {
         match self {
-            PgErrorKind::UniqueViolation {
-                constraint: Some(c),
-            }
-            | PgErrorKind::ForeignKeyViolation {
-                constraint: Some(c),
-            }
-            | PgErrorKind::CheckViolation {
-                constraint: Some(c),
-            } => Some(c.as_str()),
-            _ => None,
+            PgErrorKind::UniqueViolation { constraint }
+            | PgErrorKind::ForeignKeyViolation { constraint }
+            | PgErrorKind::CheckViolation { constraint } => constraint.as_deref(),
+            PgErrorKind::NotNullViolation | PgErrorKind::Other => None,
         }
     }
 
@@ -97,14 +95,9 @@ impl PgErrorKind {
                 "unique_violation",
                 Some("unique constraint violated for this row"),
             ),
-            PgErrorKind::CheckViolation { .. } => (
-                "validation_failed",
-                Some("check constraint violated for this row"),
-            ),
-            PgErrorKind::NotNullViolation => {
-                ("validation_failed", Some("required field is missing"))
-            }
-            PgErrorKind::Other => ("validation_failed", None),
+            PgErrorKind::CheckViolation { .. }
+            | PgErrorKind::NotNullViolation
+            | PgErrorKind::Other => ("validation_failed", None),
         }
     }
 }

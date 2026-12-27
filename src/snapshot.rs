@@ -22,13 +22,10 @@
 //! the per-project overhead a per-project snapshot map would
 //! incur.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use anyhow::Result;
 use sqlx::{PgPool, Row};
 use tokio::sync::Notify;
 
@@ -154,14 +151,14 @@ impl SnapshotStore {
     /// Atomic read. Returned `Arc` is a consistent point-in-time
     /// view; subsequent swaps don't affect it.
     pub fn read(&self) -> Arc<Snapshot> {
-        self.inner.read().expect("snapshot lock poisoned").clone()
+        Arc::clone(&self.inner.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Atomic write. Replaces the entire snapshot in one pointer
     /// swap; readers either see the old or the new, never a
     /// half-built state.
     pub fn swap(&self, next: Snapshot) {
-        let mut guard = self.inner.write().expect("snapshot lock poisoned");
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         *guard = Arc::new(next);
         drop(guard);
         self.bumped.notify_waiters();
@@ -177,7 +174,7 @@ impl Default for SnapshotStore {
 /// Read the current `config_version` sequence value. Used both
 /// at boot (to initialize the snapshot's version) and by the
 /// 5 s poll backstop.
-pub async fn read_config_version(pool: &PgPool) -> Result<i64> {
+pub async fn read_config_version(pool: &PgPool) -> Result<i64, sqlx::Error> {
     let row = sqlx::query("SELECT last_value FROM knievel.config_version")
         .fetch_one(pool)
         .await?;
@@ -198,7 +195,7 @@ pub async fn read_config_version(pool: &PgPool) -> Result<i64> {
 pub async fn run_loader<F, Fut>(pool: PgPool, store: SnapshotStore, mut reload: F)
 where
     F: FnMut(PgPool) -> Fut + Send,
-    Fut: std::future::Future<Output = Result<Snapshot>> + Send,
+    Fut: std::future::Future<Output = Result<Snapshot, sqlx::Error>> + Send,
 {
     use tokio::time::{interval, MissedTickBehavior};
     let mut tick = interval(Duration::from_secs(5));
@@ -251,7 +248,7 @@ where
 /// RLS; only this trusted in-process loader is exempt. `SET LOCAL`
 /// scopes the role to this one transaction, so it can never leak back
 /// onto the pool's request-serving connections.
-pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot> {
+pub async fn load_snapshot(pool: PgPool) -> Result<Snapshot, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL ROLE knievel_loader")
         .execute(&mut *tx)

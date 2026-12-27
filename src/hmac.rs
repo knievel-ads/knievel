@@ -12,10 +12,9 @@
 //! Spec refs: `API.md` § 4 "Signature payload",
 //! `REQUIREMENTS.md` § 6.3.
 
-#![allow(dead_code)]
-
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use hmac::digest::{Digest, Key, KeyInit};
 use hmac::{Mac, SimpleHmac};
 use sha2::Sha256;
 
@@ -70,6 +69,7 @@ pub struct SignaturePayload {
 /// Errors raised by `verify`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyError {
+    Encoding(base64::DecodeError),
     /// The encoded blob is shorter than the wire format requires
     /// or has an invalid base64 alphabet.
     Malformed,
@@ -83,6 +83,17 @@ pub enum VerifyError {
 /// Compose the binary record from `API.md` § 4. Stable across
 /// versions: any change here is a breaking change to every
 /// in-flight URL.
+fn keyed(secret: &[u8]) -> HmacSha256 {
+    let mut key = Key::<HmacSha256>::default();
+    if secret.len() <= key.len() {
+        key[..secret.len()].copy_from_slice(secret);
+    } else {
+        let digest = Sha256::digest(secret);
+        key[..digest.len()].copy_from_slice(&digest);
+    }
+    <HmacSha256 as KeyInit>::new(&key)
+}
+
 fn pack_record(p: &SignaturePayload) -> Vec<u8> {
     // project_id is variable length; we length-prefix it as u8
     // since project ids are small (`pj_` + 12 hex = 15 bytes).
@@ -100,35 +111,33 @@ fn pack_record(p: &SignaturePayload) -> Vec<u8> {
 }
 
 fn unpack_record(buf: &[u8]) -> Option<SignaturePayload> {
-    if buf.is_empty() {
-        return None;
-    }
-    let pid_len = buf[0] as usize;
-    let mut idx = 1;
-    if buf.len() < idx + pid_len + 8 + 8 + 16 + 8 + 8 {
-        return None;
-    }
-    let project_id = String::from_utf8(buf[idx..idx + pid_len].to_vec()).ok()?;
-    idx += pid_len;
-    let ad_id = i64::from_be_bytes(buf[idx..idx + 8].try_into().ok()?);
-    idx += 8;
-    let creative_id = i64::from_be_bytes(buf[idx..idx + 8].try_into().ok()?);
-    idx += 8;
-    let mut placement_id_hash = [0u8; 16];
-    placement_id_hash.copy_from_slice(&buf[idx..idx + 16]);
-    idx += 16;
-    let issued_at_secs = u64::from_be_bytes(buf[idx..idx + 8].try_into().ok()?);
-    idx += 8;
-    let mut nonce = [0u8; 8];
-    nonce.copy_from_slice(&buf[idx..idx + 8]);
+    let (project_id, rest) = split_project_id(buf)?;
+    let (ad_id, rest) = rest.split_first_chunk()?;
+    let (creative_id, rest) = rest.split_first_chunk()?;
+    let (placement_id_hash, rest) = rest.split_first_chunk()?;
+    let (issued_at_secs, rest) = rest.split_first_chunk()?;
+    let (nonce, _) = rest.split_first_chunk()?;
     Some(SignaturePayload {
-        project_id,
-        ad_id,
-        creative_id,
-        placement_id_hash,
-        issued_at_secs,
-        nonce,
+        project_id: project_id.to_string(),
+        ad_id: i64::from_be_bytes(*ad_id),
+        creative_id: i64::from_be_bytes(*creative_id),
+        placement_id_hash: *placement_id_hash,
+        issued_at_secs: u64::from_be_bytes(*issued_at_secs),
+        nonce: *nonce,
     })
+}
+
+// The caller needs the project to find the secret that verifies the record, so nothing here is trusted yet.
+pub fn unverified_project_id(signed: &str) -> Option<String> {
+    let (record, _) = signed.split_once('.')?;
+    let record = URL_SAFE_NO_PAD.decode(record).ok()?;
+    split_project_id(&record).map(|(project_id, _)| project_id.to_string())
+}
+
+fn split_project_id(record: &[u8]) -> Option<(&str, &[u8])> {
+    let (&length, rest) = record.split_first()?;
+    let (project_id, rest) = rest.split_at_checked(usize::from(length))?;
+    Some((std::str::from_utf8(project_id).ok()?, rest))
 }
 
 /// Sign the payload with `secret`, returning the URL-safe
@@ -136,7 +145,7 @@ fn unpack_record(buf: &[u8]) -> Option<SignaturePayload> {
 /// scan for the boundary cheaply.
 pub fn sign(payload: &SignaturePayload, secret: &[u8]) -> String {
     let record = pack_record(payload);
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    let mut mac = keyed(secret);
     mac.update(&record);
     let tag = mac.finalize().into_bytes();
     let r = URL_SAFE_NO_PAD.encode(&record);
@@ -158,10 +167,10 @@ pub fn verify(
     let (r_b64, m_b64) = signed.split_once('.').ok_or(VerifyError::Malformed)?;
     let record = URL_SAFE_NO_PAD
         .decode(r_b64)
-        .map_err(|_| VerifyError::Malformed)?;
+        .map_err(VerifyError::Encoding)?;
     let mac_bytes = URL_SAFE_NO_PAD
         .decode(m_b64)
-        .map_err(|_| VerifyError::Malformed)?;
+        .map_err(VerifyError::Encoding)?;
     let payload = unpack_record(&record).ok_or(VerifyError::Malformed)?;
 
     let mut ok = mac_matches(&record, &mac_bytes, current_secret);
@@ -181,9 +190,7 @@ pub fn verify(
 }
 
 fn mac_matches(record: &[u8], expected: &[u8], secret: &[u8]) -> bool {
-    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
-        return false;
-    };
+    let mut mac = keyed(secret);
     mac.update(record);
     mac.verify_slice(expected).is_ok()
 }
@@ -196,8 +203,7 @@ fn mac_matches(record: &[u8], expected: &[u8], secret: &[u8]) -> bool {
 /// reusing it would reset dedup at the rotation boundary,
 /// which is exactly the bug the spec calls out).
 pub fn dedup_key(project_id: &str, kind: EventKind, nonce: &[u8; 8]) -> [u8; 16] {
-    let mut mac =
-        HmacSha256::new_from_slice(project_id.as_bytes()).expect("HMAC accepts any key length");
+    let mut mac = keyed(project_id.as_bytes());
     mac.update(&[kind.as_byte()]);
     mac.update(nonce);
     let tag = mac.finalize().into_bytes();
@@ -210,8 +216,7 @@ pub fn dedup_key(project_id: &str, kind: EventKind, nonce: &[u8; 8]) -> [u8; 16]
 /// 16-byte field carried in the signature payload. Keyed on
 /// project_id so two projects can't collide at the row level.
 pub fn placement_id_hash(project_id: &str, placement_id: &str) -> [u8; 16] {
-    let mut mac =
-        HmacSha256::new_from_slice(project_id.as_bytes()).expect("HMAC accepts any key length");
+    let mut mac = keyed(project_id.as_bytes());
     mac.update(placement_id.as_bytes());
     let tag = mac.finalize().into_bytes();
     let mut out = [0u8; 16];
@@ -222,6 +227,22 @@ pub fn placement_id_hash(project_id: &str, placement_id: &str) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_of_any_length_signs_as_rfc_2104_says() {
+        for length in [0, 1, 63, 64, 65, 200] {
+            let secret = vec![7u8; length];
+            let mut ours = keyed(&secret);
+            let mut reference = <HmacSha256 as Mac>::new_from_slice(&secret).unwrap();
+            ours.update(b"record");
+            reference.update(b"record");
+            assert_eq!(
+                ours.finalize().into_bytes(),
+                reference.finalize().into_bytes(),
+                "key of {length} bytes"
+            );
+        }
+    }
 
     fn payload() -> SignaturePayload {
         SignaturePayload {

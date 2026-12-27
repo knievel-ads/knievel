@@ -10,8 +10,6 @@
 //! selectivity) lives here so cross-bench comparisons are
 //! apples-to-apples.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use knievel::auth::{Principal, Role, Scope, TokenType};

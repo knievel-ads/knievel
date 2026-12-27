@@ -1,7 +1,9 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
 
-use anyhow::Result;
+use crate::error::XtaskError;
 use clap::{Parser, Subcommand};
+use knievel::error::error_chain;
 
 mod bench_all;
 mod bench_env;
@@ -10,6 +12,7 @@ mod check_api_doc;
 mod check_cross_tenant;
 mod check_doc_fences;
 mod check_snake_case;
+mod error;
 mod lint_migrations;
 mod openapi;
 mod release_preflight;
@@ -106,9 +109,18 @@ enum Cmd {
     },
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.cmd {
+fn main() -> ExitCode {
+    match run(Cli::parse().cmd) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", error_chain(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cmd: Cmd) -> Result<(), XtaskError> {
+    match cmd {
         Cmd::LintMigrations { path } => lint_migrations::run(path),
         Cmd::CheckCrossTenant => check_cross_tenant::run(),
         Cmd::Openapi { check } => openapi::run(check),

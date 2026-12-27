@@ -325,29 +325,29 @@ mod tests {
     impl tracing::field::Visit for StringVisitor {
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
             use std::fmt::Write as _;
-            let _ = write!(self.0, " {}={:?}", field.name(), value);
+            write!(self.0, " {}={:?}", field.name(), value).unwrap();
         }
         fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
             use std::fmt::Write as _;
-            let _ = write!(self.0, " {}={}", field.name(), value);
+            write!(self.0, " {}={}", field.name(), value).unwrap();
         }
         fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
             use std::fmt::Write as _;
-            let _ = write!(self.0, " {}={}", field.name(), value);
+            write!(self.0, " {}={}", field.name(), value).unwrap();
         }
         fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
             use std::fmt::Write as _;
-            let _ = write!(self.0, " {}={}", field.name(), value);
+            write!(self.0, " {}={}", field.name(), value).unwrap();
         }
         fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
             use std::fmt::Write as _;
-            let _ = write!(self.0, " {}={}", field.name(), value);
+            write!(self.0, " {}={}", field.name(), value).unwrap();
         }
     }
 
     fn install_capture() -> (tracing::dispatcher::DefaultGuard, Arc<Mutex<Vec<String>>>) {
         let layer = CaptureLayer::default();
-        let buf = layer.events.clone();
+        let buf = Arc::clone(&layer.events);
         let subscriber = tracing_subscriber::registry().with(layer);
         let guard = tracing::subscriber::set_default(subscriber);
         (guard, buf)

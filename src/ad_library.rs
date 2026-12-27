@@ -10,8 +10,6 @@
 //!
 //! Spec refs: `API.md` § 2.4, `REQUIREMENTS.md` § 5.1.
 
-#![allow(clippy::large_enum_variant)]
-
 use poem::web::Data;
 use poem_openapi::{param::Path, payload::Json, ApiResponse, Object, OpenApi};
 
@@ -88,6 +86,10 @@ const COLS: &str = r#"
 "#;
 
 #[derive(ApiResponse)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one response is built per request, and a box would hide its typed body"
+)]
 pub enum CreateResp {
     #[oai(status = 201)]
     Created(Json<AdLibraryItem>),
@@ -110,6 +112,10 @@ pub enum ListResp {
     Internal(Json<ErrorEnvelope>),
 }
 #[derive(ApiResponse)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one response is built per request, and a box would hide its typed body"
+)]
 pub enum GetResp {
     #[oai(status = 200)]
     Ok(Json<AdLibraryItem>),
@@ -121,6 +127,10 @@ pub enum GetResp {
     Internal(Json<ErrorEnvelope>),
 }
 #[derive(ApiResponse)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one response is built per request, and a box would hide its typed body"
+)]
 pub enum UpdateResp {
     #[oai(status = 200)]
     Ok(Json<AdLibraryItem>),
@@ -271,7 +281,10 @@ impl AdLibraryApi {
         };
         let mut tx = match db::begin_bound(pool, &path_org, None).await {
             Ok(t) => t,
-            Err(_) => return ListResp::Internal(Json(err("db_error", "begin tx failed"))),
+            Err(e) => {
+                tracing::error!(error = %e, "ad library begin tx failed");
+                return ListResp::Internal(Json(err("db_error", "begin tx failed")));
+            }
         };
         let sql = format!(
             "SELECT {COLS} FROM knievel.ad_library_items ORDER BY created_at DESC LIMIT 500"
@@ -315,7 +328,10 @@ impl AdLibraryApi {
         };
         let mut tx = match db::begin_bound(pool, &path_org, None).await {
             Ok(t) => t,
-            Err(_) => return GetResp::Internal(Json(err("db_error", "begin tx failed"))),
+            Err(e) => {
+                tracing::error!(error = %e, "ad library begin tx failed");
+                return GetResp::Internal(Json(err("db_error", "begin tx failed")));
+            }
         };
         let sql = format!("SELECT {COLS} FROM knievel.ad_library_items WHERE id = $1");
         match sqlx::query_as::<_, AdLibraryItem>(&sql)
@@ -358,7 +374,10 @@ impl AdLibraryApi {
         };
         let mut tx = match db::begin_bound(pool, &path_org, None).await {
             Ok(t) => t,
-            Err(_) => return UpdateResp::Internal(Json(err("db_error", "begin tx failed"))),
+            Err(e) => {
+                tracing::error!(error = %e, "ad library begin tx failed");
+                return UpdateResp::Internal(Json(err("db_error", "begin tx failed")));
+            }
         };
         let sql = format!(
             "UPDATE knievel.ad_library_items SET

@@ -7,8 +7,8 @@
 //!
 //! Skipped (with a warning) when `DATABASE_URL` is not set.
 
-use anyhow::Result;
 use knievel::cli::seed_demo::{run, SeedDemoArgs};
+use testlib::Result;
 
 #[tokio::test]
 async fn seed_demo_seeds_a_decision_ready_project() -> Result<()> {

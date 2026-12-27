@@ -56,23 +56,29 @@ fn signed_prev() -> &'static String {
 
 #[library_benchmark]
 fn iai_hmac_verify_hot() {
-    let _ = verify(
-        black_box(signed_now()),
-        secret_now(),
-        None,
-        NOW_SECS,
-        TTL_SECS,
+    black_box(
+        verify(
+            black_box(signed_now()),
+            secret_now(),
+            None,
+            NOW_SECS,
+            TTL_SECS,
+        )
+        .is_ok(),
     );
 }
 
 #[library_benchmark]
 fn iai_hmac_verify_cold() {
-    let _ = verify(
-        black_box(signed_prev()),
-        secret_now(),
-        Some(secret_prev()),
-        NOW_SECS,
-        TTL_SECS,
+    black_box(
+        verify(
+            black_box(signed_prev()),
+            secret_now(),
+            Some(secret_prev()),
+            NOW_SECS,
+            TTL_SECS,
+        )
+        .is_ok(),
     );
 }
 

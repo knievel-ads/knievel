@@ -12,8 +12,8 @@
 //!
 //! Skipped (with a warning) when `DATABASE_URL` is not set.
 
-use anyhow::Result;
 use std::time::{SystemTime, UNIX_EPOCH};
+use testlib::Result;
 
 use knievel::cli::seed_demo::{run, SeedDemoArgs, SeedDemoOutput};
 
@@ -26,14 +26,14 @@ fn skip_if_no_db() -> bool {
 }
 
 async fn seed(db_url: &str, org: &str, project: &str) -> Result<SeedDemoOutput> {
-    run(SeedDemoArgs {
+    Ok(run(SeedDemoArgs {
         database_url: db_url.to_string(),
         org_external_id: org.to_string(),
         project_external_id: project.to_string(),
         token: None,
         write_token_to: None,
     })
-    .await
+    .await?)
 }
 
 /// Insert `n` identical decision events for a project at `ts_secs`.

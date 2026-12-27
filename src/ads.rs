@@ -8,8 +8,6 @@
 //!
 //! Spec refs: `API.md` § 3.4.
 
-#![allow(clippy::large_enum_variant)]
-
 use poem::web::Data;
 use poem_openapi::{
     param::{Path, Query},
@@ -20,7 +18,7 @@ use poem_openapi::{
 use crate::api_tags::ApiTags;
 use crate::auth::security::BearerAuth;
 use crate::auth::Role;
-use crate::batch::{classify_pg_error, BatchErrorDetail, BatchErrorEnvelope};
+use crate::batch::{BatchErrorDetail, BatchErrorEnvelope};
 use crate::handlers::{open_project_tx, AuthzError};
 use crate::orgs::{ErrorBody, ErrorEnvelope};
 use crate::state::AppState;
@@ -439,8 +437,7 @@ impl AdsApi {
             match r {
                 Ok(a) => out.push(a),
                 Err(e) => {
-                    let m = format!("{e}");
-                    let (code, msg) = classify_pg_error(&m);
+                    let (code, msg) = crate::sql::classify_pg_error(&e).as_batch_detail();
                     details.push(BatchErrorDetail {
                         index: idx as i32,
                         field: if code == "fk_not_found" {
@@ -456,7 +453,7 @@ impl AdsApi {
             }
         }
         if !details.is_empty() {
-            let _ = tx.rollback().await;
+            crate::db::rollback(tx).await;
             return BatchResp::PartialFailure(Json(BatchErrorEnvelope::partial_failure(
                 total, details,
             )));

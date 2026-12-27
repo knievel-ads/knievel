@@ -5,8 +5,6 @@
 //! Carries the same `#![allow(dead_code)]` budget as the binary
 //! while Phase 2 is still wiring consumers.
 
-#![allow(dead_code)]
-
 pub mod ad_library;
 pub mod admin_ui;
 pub mod ads;
@@ -22,6 +20,7 @@ pub mod creative_templates;
 pub mod creatives;
 pub mod db;
 pub mod decisions;
+pub mod error;
 pub mod etag;
 pub mod event_endpoints;
 pub mod events;

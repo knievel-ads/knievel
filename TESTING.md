@@ -597,9 +597,10 @@ cannot race floating image aliases or downstream `main`.
 `rust-toolchain.toml` is the normal-toolchain authority. The local
 `rust-setup` composite activates it, optionally adds target triples, supports
 nested workspace/target mappings, and restores one pinned
-`Swatinem/rust-cache` layer. There is no sccache wrapper and no repository CI
-override of incremental compilation. A separate lane checks the explicit Rust
-1.94.1 MSRV.
+`Swatinem/rust-cache` layer. GitHub scopes a pull request's caches to that pull
+request, so only runs on `main` save, and each shared key has one saving job.
+There is no sccache wrapper. CI builds the dev profile without debug info. A
+separate lane checks the explicit Rust 1.94.1 MSRV.
 
 ### 12.3 Reproducible non-Rust tooling
 
@@ -612,11 +613,17 @@ canonical syntax is `cargo xtask build-image --tag knievel:dev`.
 
 ### 12.4 CI DAG
 
-`prime` runs formatting, clippy, test compilation, and benchmark compilation.
-The required fan-out covers unit/property, Postgres integration, API contract,
-xtask linters, documentation links, OpenAPI drift, UI drift/type/lint/test/build,
-Helm/kubeconform, gem build plus compose smoke, four acceptance shards, Rust
+`prime` runs formatting, clippy, and benchmark compilation, and compiles every
+test binary once into a nextest archive. The unit/property, Postgres
+integration, API contract and four acceptance lanes download that archive and
+run it, so none of them compiles Rust. Every other lane starts at once: the
+dependency policy, xtask linters, documentation links, OpenAPI drift, UI
+drift/type/lint/test/build, Helm/kubeconform, gem build plus compose smoke, Rust
 1.94.1, and a non-publishing Apple Silicon CLI smoke.
+
+`cargo deny check` in the dependency-policy lane reads `deny.toml`: RustSec
+advisories, yanked crates, licenses and registries. `security.yml` repeats the
+advisory check every Monday, because an advisory can land with no change here.
 
 The permanently named **`CI result`** job uses `if: always()` and fails unless
 every listed lane reports `success`; failed or dependency-skipped lanes cannot

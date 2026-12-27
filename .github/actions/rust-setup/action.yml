@@ -21,6 +21,10 @@ inputs:
     description: 'Comma-separated rustup target triples to install'
     required: false
     default: ''
+  save-cache:
+    description: "Save the cache on main. Pass 'false' where another job owns the shared key"
+    required: false
+    default: 'true'
 
 runs:
   using: 'composite'
@@ -49,3 +53,5 @@ runs:
         shared-key: ${{ inputs.shared-key }}
         workspaces: ${{ inputs.workspaces }}
         cache-on-failure: 'true'
+        # A pull request's caches are readable only by that pull request, so main saves and the rest restore.
+        save-if: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
